@@ -361,7 +361,7 @@ def main(demo=False):
 
   model_name = frogpilot_toggles.model
   model_version = frogpilot_utilities.get_model_version(model_name)
-  v7_model = model_version == "v7"
+  v7_model = model_name == "not-too-shabby"
   combined_model = frogpilot_utilities.is_combined_model(model_name)
   lat_smooth_seconds = frogpilot_utilities.get_model_lat_smooth_seconds(model_name)
   use_curvature_from_plan = not frogpilot_utilities.use_desired_curvature_action(model_name)

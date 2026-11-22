@@ -449,7 +449,7 @@ def load_json_file(path):
 def model_files(model, version):
   if version in frogpilot_variables.THNEED_MODEL_VERSIONS:
     return [(f"{model}.thneed", "model")]
-  if version == "v7":
+  if model == "not-too-shabby":
     return [(f"{model}.pkl", "model")]
   if version == frogpilot_variables.COMBINED_MODEL_VERSION:
     return [(f"{model}_{filename}", description) for filename, description in frogpilot_variables.TINYGRAD_COMBINED_FILES]
