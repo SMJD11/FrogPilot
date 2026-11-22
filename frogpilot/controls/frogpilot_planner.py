@@ -98,6 +98,14 @@ class FrogPilotPlanner:
 
     self.lead_relevant = self.is_lead_relevant(self.lead_one, sm["carState"].standstill, v_ego)
 
+    slc_limit_mps = None
+    if frogpilot_toggles.speed_limit_controller and getattr(self.frogpilot_vcruise, "slc_target", 0) > 0:
+      v_ego_diff = max(sm["carState"].vEgoCluster, v_ego) - v_ego
+      slc_limit_mps = max(
+        max(self.frogpilot_vcruise.slc.overridden_speed, self.frogpilot_vcruise.slc_target + self.frogpilot_vcruise.slc_offset) - v_ego_diff,
+        frogpilot_variables.CRUISING_SPEED,
+      )
+
     self.alpamayo_decision = self.alpamayo_supervisor.update(
       now_s=time.monotonic(),
       v_ego=v_ego,
@@ -118,6 +126,7 @@ class FrogPilotPlanner:
       eps_torque=sm["carState"].steeringTorqueEps,
       lead_present=self.lead_relevant,
       lead_d_rel=float(self.lead_one.dRel) if self.lead_relevant else 999.0,
+      slc_limit_mps=slc_limit_mps,
       model_v2_x=sm["modelV2"].position.x,
       model_v2_y=sm["modelV2"].position.y,
       model_v2_yaw=sm["modelV2"].orientation.z,

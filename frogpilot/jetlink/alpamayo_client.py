@@ -343,7 +343,7 @@ class AlpamayoCoPilot:
     fused, telemetry = fuse_model_output(model_output, pred, effective_mode, now_s, v_ego)
     if pred is not None and pred.frame_id != self._last_published_frame_id:
       self._last_published_frame_id = pred.frame_id
-      self._last_lat_div_3s_m = float(telemetry.get("lat_3s_m", 0.0) or 0.0)
+      self._last_lat_div_3s_m = float(telemetry.get("lat_div_3s_signed_m", 0.0) or 0.0)
       self._publish_plan_packet(pred, self._last_lat_div_3s_m)
     if now_s - self._last_runtime_write >= RUNTIME_WRITE_S:
       self._last_runtime_write = now_s

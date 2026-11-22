@@ -187,12 +187,14 @@ def compute_divergence(nts_plan: np.ndarray, alp_plan: np.ndarray) -> dict[str, 
   m3 = T_IDXS <= 3.10
   d_xy = np.hypot(alp_plan[:, 0] - nts_plan[:, 0], alp_plan[:, 1] - nts_plan[:, 1])
   d_lat = np.abs(alp_plan[:, 1] - nts_plan[:, 1])
+  lat_signed_3s = float(np.interp(3.0, T_IDXS, alp_plan[:, 1] - nts_plan[:, 1]))
   v_nts_1s = float(np.interp(1.0, T_IDXS, nts_plan[:, 3]))
   v_alp_1s = float(np.interp(1.0, T_IDXS, alp_plan[:, 3]))
   return {
     "ade_1s_m": round(float(np.mean(d_xy[m1])), 3),
     "ade_3s_m": round(float(np.mean(d_xy[m3])), 3),
     "lat_3s_m": round(float(np.mean(d_lat[m3])), 3),
+    "lat_div_3s_signed_m": round(lat_signed_3s, 3),
     "speed_diff_1s_mps": round(v_alp_1s - v_nts_1s, 2),
   }
 
