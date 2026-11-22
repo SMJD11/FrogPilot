@@ -23,6 +23,12 @@ const ALPAMAYO_PRESETS = [
   ["A2", "A2 — 534 ms (1.87 Hz, Turbo FastV 35%, 0.552m)"]
 ];
 
+const ALPAMAYO_LONG_MODES = [
+  [0, "Chill + Alpamayo (Recommended)", "Normal/Chill radar ACC + Alpamayo speed ceiling for construction, blocked lanes, merges, ramps, turns, workers & Confirm-to-Go stops."],
+  [1, "CEM + Alpamayo Vote/Veto", "FrogPilot Conditional Experimental Mode with Alpamayo confirming hazards and vetoing phantom red-light stops."],
+  [2, "Experimental + Alpamayo Guard", "Full Experimental longitudinal with Alpamayo speed/construction/EPS turn safety envelope."]
+];
+
 async function savePatch(patch, okMsg) {
   try {
     await P.request("POST", "/api/jetlink", patch);
@@ -40,13 +46,21 @@ P.page("jetlink", {
     const jl = data.jetlink || {};
     const al = data.alpamayo || {};
     const rt = al.runtime || null;
+    const sup = al.supervisor || null;
 
     const jlMsg = (jl.progress && jl.progress.msg) ? P.esc(jl.progress.msg) : P.esc(jl.phase || "off");
     const jlWarn = jl.unavailable ? `<div class="notice">${P.ic("info")}<span><b>JetLink unavailable:</b> ${P.esc(jl.unavailable)}</span></div>` : "";
+    const supLine = sup && sup.active
+      ? `<br><b>Supervisor:</b> ${P.esc(sup.scene_label || "CLEAR")}` +
+        (sup.v_ceiling_mph != null ? ` · Ceiling: ${P.esc(String(sup.v_ceiling_mph))} mph` : "") +
+        (sup.lane_change_recommendation && sup.lane_change_recommendation !== "none" ? ` · Advisory: ${P.esc(sup.lane_change_recommendation)}` : "") +
+        (sup.confirm_to_go_holding ? ` · <b>HOLDING (Tap Gas/RES)</b>` : "")
+      : "";
     const alStatus = rt
       ? `<b>${rt.connected ? "Connected" : "Waiting"}</b> · mode=${P.esc(rt.mode || al.mode_name)} · preset=${P.esc(rt.preset || al.preset)}` +
         (rt.latency_ms ? ` · ${P.esc(String(rt.latency_ms))} ms` : "") +
         (rt.ade_3s_m != null ? ` · ADE@3s vs NTS: ${P.esc(String(rt.ade_3s_m))} m` : "") +
+        supLine +
         (rt.cot_text ? `<br><span class="mono">CoT: ${P.esc(rt.cot_text)}</span>` : "") +
         (rt.error ? `<br><span class="mono">Last error: ${P.esc(rt.error)}</span>` : "")
       : `Idle (starts automatically onroad when Alpamayo Mode is enabled).`;
@@ -80,6 +94,11 @@ P.page("jetlink", {
               ${ALPAMAYO_MODES.map(([v, name, desc]) => `<option value="${v}" ${al.mode === v ? "selected" : ""}>${P.esc(name)} — ${P.esc(desc)}</option>`).join("")}
             </select>
           </label>
+          <label>Longitudinal Strategy (ES 350 Construction / Turns / Stops)
+            <select data-al-long-mode style="margin-top:4px;width:100%;">
+              ${ALPAMAYO_LONG_MODES.map(([v, name, desc]) => `<option value="${v}" ${(al.long_mode || 0) === v ? "selected" : ""}>${P.esc(name)} — ${P.esc(desc)}</option>`).join("")}
+            </select>
+          </label>
           <label>Speed / Accuracy Preset
             <select data-al-preset style="margin-top:4px;width:100%;">
               ${ALPAMAYO_PRESETS.map(([v, label]) => `<option value="${v}" ${al.preset === v ? "selected" : ""}>${P.esc(label)}</option>`).join("")}
@@ -103,6 +122,9 @@ P.page("jetlink", {
         });
         root.querySelector("[data-al-mode]")?.addEventListener("change", e => {
           savePatch({ alpamayo_mode: Number(e.target.value) }, "Saved Alpamayo mode");
+        });
+        root.querySelector("[data-al-long-mode]")?.addEventListener("change", e => {
+          savePatch({ alpamayo_long_mode: Number(e.target.value) }, "Saved Alpamayo longitudinal strategy");
         });
         root.querySelector("[data-al-preset]")?.addEventListener("change", e => {
           savePatch({ alpamayo_preset: e.target.value }, "Saved Alpamayo preset");

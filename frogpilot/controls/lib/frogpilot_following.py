@@ -70,6 +70,14 @@ class FrogPilotFollowing:
     if self.frogpilot_planner.frogpilot_weather.weather_id != 0:
       self.t_follow = min(self.t_follow + self.frogpilot_planner.frogpilot_weather.increase_following_distance, frogpilot_variables.MAX_T_FOLLOW)
 
+    alp_dec = getattr(self.frogpilot_planner, "alpamayo_decision", None)
+    if alp_dec is not None and alp_dec.apply_control:
+      if alp_dec.t_follow_offset_s > 0.0:
+        self.t_follow = min(self.t_follow + float(alp_dec.t_follow_offset_s), frogpilot_variables.MAX_T_FOLLOW)
+      if alp_dec.jerk_scale > 1.0:
+        self.acceleration_jerk *= float(alp_dec.jerk_scale)
+        self.speed_jerk *= float(alp_dec.jerk_scale)
+
     self.base_t_follow = self.t_follow
 
     if long_control_active and self.frogpilot_planner.lead_one.status:

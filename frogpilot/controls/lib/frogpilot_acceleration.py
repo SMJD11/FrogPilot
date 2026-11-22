@@ -90,3 +90,10 @@ class FrogPilotAcceleration:
         self.min_accel = float(get_coast_accel(0))
     else:
       self.min_accel = CRUISE_MIN_ACCEL
+
+    alp_dec = getattr(self.frogpilot_planner, "alpamayo_decision", None)
+    if alp_dec is not None and alp_dec.apply_control:
+      if alp_dec.max_accel_cap is not None:
+        self.max_accel = min(self.max_accel, float(alp_dec.max_accel_cap))
+      if alp_dec.min_accel_override is not None:
+        self.min_accel = min(self.min_accel, max(float(alp_dec.min_accel_override), ACCEL_MIN))

@@ -28,7 +28,9 @@ import numpy as np
 from openpilot.frogpilot.jetlink import store
 from openpilot.frogpilot.jetlink.alpamayo_fusion import (
   AlpamayoPrediction,
+  MODE_LONG_ASSIST,
   MODE_OFF,
+  flu_to_frd,
   fuse_model_output,
 )
 from openpilot.frogpilot.jetlink.warp import nv12_to_rgb_resized
@@ -216,6 +218,8 @@ class AlpamayoCoPilot:
     self._last_error: str | None = None
     self._frames_done = 0
     self._last_runtime_write = 0.0
+    self._last_published_frame_id = -1
+    self._last_lat_div_3s_m = 0.0
 
     self._ego = EgoHistoryTracker()
     self._thread: threading.Thread | None = None
@@ -302,6 +306,24 @@ class AlpamayoCoPilot:
     self._wake.set()
     return True
 
+  def _publish_plan_packet(self, pred: AlpamayoPrediction, lat_div_3s_m: float = 0.0) -> None:
+    """Publish compact FRD trajectory packet to RAM for 20 Hz `FrogPilotPlanner` supervisor."""
+    xyz_frd, yaw_frd = flu_to_frd(pred.traj_xyz_flu, pred.traj_yaw_flu)
+    store.write_alpamayo_plan({
+      "frame_id": pred.frame_id,
+      "capture_mono_s": pred.capture_mono_s,
+      "received_mono_s": pred.received_mono_s,
+      "latency_ms": round(pred.latency_ms, 1),
+      "preset": pred.preset,
+      "cot_text": pred.cot_text,
+      "should_stop": pred.should_stop,
+      "min_accel": pred.min_accel,
+      "nts_lat_div_3s_m": round(float(lat_div_3s_m), 3),
+      "traj_x_frd": np.round(xyz_frd[:, 0], 3).tolist(),
+      "traj_y_frd": np.round(xyz_frd[:, 1], 3).tolist(),
+      "traj_yaw_frd": np.round(yaw_frd, 4).tolist(),
+    })
+
   def apply(
     self,
     model_output: dict[str, np.ndarray],
@@ -314,11 +336,15 @@ class AlpamayoCoPilot:
     self._poll_settings(now_s)
     if self._mode == MODE_OFF:
       return model_output
-    # Never fight an active 20 Hz JetLink big model; drop back to shadow observation if both are enabled
-    effective_mode = 1 if (jetlink_big_active and self._mode > 1) else self._mode
+    # Never fight an active 20 Hz JetLink big model on steering; keep Longitudinal/Chill supervision active!
+    effective_mode = MODE_LONG_ASSIST if (jetlink_big_active and self._mode > MODE_LONG_ASSIST) else self._mode
     with self._lock:
       pred = self._latest_pred
     fused, telemetry = fuse_model_output(model_output, pred, effective_mode, now_s, v_ego)
+    if pred is not None and pred.frame_id != self._last_published_frame_id:
+      self._last_published_frame_id = pred.frame_id
+      self._last_lat_div_3s_m = float(telemetry.get("lat_3s_m", 0.0) or 0.0)
+      self._publish_plan_packet(pred, self._last_lat_div_3s_m)
     if now_s - self._last_runtime_write >= RUNTIME_WRITE_S:
       self._last_runtime_write = now_s
       store.write_alpamayo_runtime({
@@ -423,6 +449,7 @@ class AlpamayoCoPilot:
           self._connected = True
           self._last_error = None
           self._frames_done += 1
+        self._publish_plan_packet(pred, self._last_lat_div_3s_m)
       except Exception as e:
         with self._lock:
           self._connected = False

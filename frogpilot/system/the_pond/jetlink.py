@@ -39,13 +39,18 @@ def _jetlink_status_dict() -> dict:
 
 def _alpamayo_status_dict() -> dict:
   mode = store.get_alpamayo_mode()
+  long_mode = store.get_alpamayo_long_mode()
   return {
     "mode": mode,
     "mode_name": store.ALPAMAYO_MODES[mode],
+    "long_mode": long_mode,
+    "long_mode_name": store.ALPAMAYO_LONG_MODES[long_mode],
+    "long_modes": list(store.ALPAMAYO_LONG_MODES),
     "host": store.get_alpamayo_host(),
     "preset": store.get_alpamayo_preset(),
     "presets": list(store.ALPAMAYO_PRESETS),
     "runtime": store.read_alpamayo_runtime(),
+    "supervisor": store.read_alpamayo_supervisor_status(),
   }
 
 
@@ -87,6 +92,12 @@ async def update_jetlink(request):
     if preset not in store.ALPAMAYO_PRESETS:
       raise web.HTTPBadRequest(text="invalid_alpamayo_preset")
     store.put_value(store.KEY_ALPAMAYO_PRESET, preset, block=True)
+
+  if "alpamayo_long_mode" in body:
+    long_mode = body["alpamayo_long_mode"]
+    if not isinstance(long_mode, int) or not (0 <= long_mode < len(store.ALPAMAYO_LONG_MODES)):
+      raise web.HTTPBadRequest(text="invalid_alpamayo_long_mode")
+    store.put_value(store.KEY_ALPAMAYO_LONG_MODE, long_mode, block=True)
 
   return web.json_response({
     "jetlink": _jetlink_status_dict(),
