@@ -187,7 +187,7 @@ class ModelManager:
     return self.model_version(model) in frogpilot_variables.THNEED_MODEL_VERSIONS
 
   def is_v7_model(self, model):
-    return self.model_version(model) == "v7"
+    return model == "not-too-shabby"
 
   def link_default_models(self):
     default_models = [
