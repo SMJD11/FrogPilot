@@ -33,6 +33,7 @@ KEY_ALPAMAYO_MODE = "AlpamayoMode"               # INT: 0=off, 1=shadow, 2=long_
 KEY_ALPAMAYO_HOST = "AlpamayoHost"               # STR: "host:port" (e.g. "10.0.0.2:8765")
 KEY_ALPAMAYO_PRESET = "AlpamayoPreset"           # STR: "L4" (default), "L1", "L2", "A2"
 KEY_ALPAMAYO_LONG_MODE = "AlpamayoLongMode"      # INT: 0=chill_alpamayo, 1=cem_alpamayo, 2=exp_alpamayo
+KEY_ALPAMAYO_CONFIRM_GO = "AlpamayoConfirmGo"    # BOOL ("0"=auto-go on green/clear VLA, "1"=always confirm non-lead stops)
 
 ALPAMAYO_MODES = ("off", "shadow", "long_assist", "full_plan")
 ALPAMAYO_PRESETS = ("L4", "L2", "L1", "A2")
@@ -53,6 +54,7 @@ INT_KEYS = frozenset({
 BOOL_KEYS = frozenset({
   KEY_JETLINK_CHARGE_PHONE,
   KEY_IS_OFFROAD,
+  KEY_ALPAMAYO_CONFIRM_GO,
 })
 
 
@@ -198,6 +200,10 @@ def get_alpamayo_preset(directory: Path | None = None) -> str:
 def get_alpamayo_long_mode(directory: Path | None = None) -> int:
   val = get_value(KEY_ALPAMAYO_LONG_MODE, directory)
   return val if isinstance(val, int) and 0 <= val < len(ALPAMAYO_LONG_MODES) else 0
+
+
+def get_alpamayo_confirm_go(directory: Path | None = None) -> bool:
+  return bool(get_value(KEY_ALPAMAYO_CONFIRM_GO, directory))
 
 
 def write_alpamayo_runtime(payload: dict[str, Any]) -> None:

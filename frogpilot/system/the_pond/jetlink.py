@@ -46,6 +46,7 @@ def _alpamayo_status_dict() -> dict:
     "long_mode": long_mode,
     "long_mode_name": store.ALPAMAYO_LONG_MODES[long_mode],
     "long_modes": list(store.ALPAMAYO_LONG_MODES),
+    "confirm_go": store.get_alpamayo_confirm_go(),
     "host": store.get_alpamayo_host(),
     "preset": store.get_alpamayo_preset(),
     "presets": list(store.ALPAMAYO_PRESETS),
@@ -98,6 +99,9 @@ async def update_jetlink(request):
     if not isinstance(long_mode, int) or not (0 <= long_mode < len(store.ALPAMAYO_LONG_MODES)):
       raise web.HTTPBadRequest(text="invalid_alpamayo_long_mode")
     store.put_value(store.KEY_ALPAMAYO_LONG_MODE, long_mode, block=True)
+
+  if "alpamayo_confirm_go" in body:
+    store.put_value(store.KEY_ALPAMAYO_CONFIRM_GO, bool(body["alpamayo_confirm_go"]), block=True)
 
   return web.json_response({
     "jetlink": _jetlink_status_dict(),

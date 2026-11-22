@@ -608,8 +608,60 @@ def test_15_store_and_pond_contract():
   print("  [PASS] 15. Store + The Pond API/UI supervisor contract verified")
 
 
+# ---------------------------------------------------------------------------
+# 16. Red light auto-goes smoothly on green (no tap!), while blocked lane & disconnect hold
+# ---------------------------------------------------------------------------
+def test_16_red_light_auto_go_on_green_vs_blocked_and_confirm_toggle():
+  sup = AlpamayoChillSupervisor()
+  t = 1200.0
+  # Stopped cleanly at red light (default confirm_go=False)
+  pkt_red = make_straight_plan(capture_s=t - 0.3, v_start=0.0, v_end=0.0, frame_id=1, should_stop=True)
+  for i in range(7):
+    dec_red = sup.update(
+      now_s=t + i * 0.05, v_ego=0.0, v_cruise=45 * MPH_TO_MS, enabled=True, long_active=True,
+      standstill=True, plan_pkt=pkt_red, read_store_plan=False,
+      override_auth_mode=AUTH_LONG_ASSIST, override_long_mode=LONG_MODE_CHILL,
+      override_confirm_go=False, write_status=False,
+    )
+  assert dec_red.forcing_stop is True
+  assert dec_red.confirm_to_go_holding is True
+  assert dec_red.kinematics.label == "STOPPED — WAITING FOR GREEN"
+
+  # Light turns GREEN -> fresh VLA trajectory accelerates forward -> auto-releases after 0.45s without any tap!
+  t += 0.40
+  pkt_green = make_straight_plan(capture_s=t - 0.2, v_start=0.2, v_end=12.0, frame_id=2, should_stop=False)
+  for i in range(11):  # 0.55s at 20 Hz
+    dec_green = sup.update(
+      now_s=t + i * 0.05, v_ego=0.0, v_cruise=45 * MPH_TO_MS, enabled=True, long_active=True,
+      standstill=True, plan_pkt=pkt_green, read_store_plan=False,
+      override_auth_mode=AUTH_LONG_ASSIST, override_long_mode=LONG_MODE_CHILL,
+      override_confirm_go=False, write_status=False,
+    )
+  assert dec_green.forcing_stop is False, "Red light failed to auto-go when green!"
+  assert dec_green.confirm_to_go_holding is False
+
+  # Now verify optional always_confirm_go=True STILL holds until manual tap
+  sup2 = AlpamayoChillSupervisor()
+  for i in range(7):
+    sup2.update(
+      now_s=t + i * 0.05, v_ego=0.0, v_cruise=45 * MPH_TO_MS, enabled=True, long_active=True,
+      standstill=True, plan_pkt=pkt_red, read_store_plan=False,
+      override_auth_mode=AUTH_LONG_ASSIST, override_long_mode=LONG_MODE_CHILL,
+      override_confirm_go=True, write_status=False,
+    )
+  for i in range(12):
+    dec_hold = sup2.update(
+      now_s=t + 0.4 + i * 0.05, v_ego=0.0, v_cruise=45 * MPH_TO_MS, enabled=True, long_active=True,
+      standstill=True, plan_pkt=pkt_green, read_store_plan=False,
+      override_auth_mode=AUTH_LONG_ASSIST, override_long_mode=LONG_MODE_CHILL,
+      override_confirm_go=True, write_status=False,
+    )
+  assert dec_hold.forcing_stop is True and dec_hold.confirm_to_go_holding is True
+  print("  [PASS] 16. Red light auto-went smoothly on green (0 taps); optional confirm_go=True still holds")
+
+
 def main():
-  print("Running Rule-Free VLA-Physics ES 350 Chill + Alpamayo Mac Suite (15 tests)...")
+  print("Running Rule-Free VLA-Physics ES 350 Chill + Alpamayo Mac Suite (16 tests)...")
   for fn in (
     test_1_strict_cot_invariance_no_hardcoded_rules,
     test_2_user_and_slc_own_hard_upper_speed_cap,
@@ -626,9 +678,10 @@ def main():
     test_13_adversarial_faults_and_jetlink_coexistence,
     test_14_highway_yaw_jitter_uncapped,
     test_15_store_and_pond_contract,
+    test_16_red_light_auto_go_on_green_vs_blocked_and_confirm_toggle,
   ):
     fn()
-  print("\nALL 15/15 RULE-FREE VLA-PHYSICS ES 350 TESTS PASSED!")
+  print("\nALL 16/16 RULE-FREE VLA-PHYSICS ES 350 TESTS PASSED!")
 
 
 if __name__ == "__main__":

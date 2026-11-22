@@ -99,6 +99,11 @@ P.page("jetlink", {
               ${ALPAMAYO_LONG_MODES.map(([v, name, desc]) => `<option value="${v}" ${(al.long_mode || 0) === v ? "selected" : ""}>${P.esc(name)} — ${P.esc(desc)}</option>`).join("")}
             </select>
           </label>
+          <label class="switch">
+            <input type="checkbox" data-al-confirm-go ${al.confirm_go ? "checked" : ""}>
+            <span class="track"></span>
+            <span>Require Gas/RES tap after every non-lead stop (off = Auto-Go when green light clears; blocked lanes & disconnects still hold)</span>
+          </label>
           <label>Speed / Accuracy Preset
             <select data-al-preset style="margin-top:4px;width:100%;">
               ${ALPAMAYO_PRESETS.map(([v, label]) => `<option value="${v}" ${al.preset === v ? "selected" : ""}>${P.esc(label)}</option>`).join("")}
@@ -125,6 +130,9 @@ P.page("jetlink", {
         });
         root.querySelector("[data-al-long-mode]")?.addEventListener("change", e => {
           savePatch({ alpamayo_long_mode: Number(e.target.value) }, "Saved Alpamayo longitudinal strategy");
+        });
+        root.querySelector("[data-al-confirm-go]")?.addEventListener("change", e => {
+          savePatch({ alpamayo_confirm_go: Boolean(e.target.checked) }, "Saved Confirm-to-Go preference");
         });
         root.querySelector("[data-al-preset]")?.addEventListener("change", e => {
           savePatch({ alpamayo_preset: e.target.value }, "Saved Alpamayo preset");

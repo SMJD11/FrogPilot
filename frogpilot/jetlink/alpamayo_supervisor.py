@@ -364,6 +364,7 @@ class AlpamayoChillSupervisor:
     self._last_poll_s = -10.0
     self._auth_mode = AUTH_OFF
     self._long_mode = LONG_MODE_CHILL
+    self._always_confirm_go = False
 
     # Continuous VLA speed-hold state (zero scenario regexes!)
     self._smoothed_ceiling_mps: float | None = None
@@ -384,10 +385,13 @@ class AlpamayoChillSupervisor:
     # EPS torque-saturation shedding
     self._torque_sat_timer = 0.0
 
-    # Sticky Confirm-to-Go hold state (NEVER auto-releases on disconnect!)
+    # Standstill stop-hold state (auto-goes on fresh clear green-light VLA launch;
+    # ALWAYS holds on blocked lane, disconnect/stale, or when always_confirm_go is enabled!)
     self._forcing_stop_active = False
     self._forcing_stop_dist_m = 0.0
     self._confirm_to_go_holding = False
+    self._stop_hold_requires_confirm = False
+    self._stop_release_timer = 0.0
     self._driver_stop_override = False
     self._stop_confirm_timer = 0.0
 
@@ -406,15 +410,26 @@ class AlpamayoChillSupervisor:
     self._forcing_stop_active = False
     self._forcing_stop_dist_m = 0.0
     self._confirm_to_go_holding = False
+    self._stop_hold_requires_confirm = False
+    self._stop_release_timer = 0.0
     self._driver_stop_override = False
     self._stop_confirm_timer = 0.0
 
-  def _poll_settings(self, now_s: float, *, override_auth_mode: int | None = None, override_long_mode: int | None = None) -> None:
+  def _poll_settings(
+    self,
+    now_s: float,
+    *,
+    override_auth_mode: int | None = None,
+    override_long_mode: int | None = None,
+    override_confirm_go: bool | None = None,
+  ) -> None:
     if override_auth_mode is not None:
       self._auth_mode = int(override_auth_mode)
     if override_long_mode is not None:
       self._long_mode = int(override_long_mode)
-    if override_auth_mode is not None and override_long_mode is not None:
+    if override_confirm_go is not None:
+      self._always_confirm_go = bool(override_confirm_go)
+    if override_auth_mode is not None and override_long_mode is not None and override_confirm_go is not None:
       return
     if now_s - self._last_poll_s >= 1.0:
       self._last_poll_s = now_s
@@ -422,6 +437,8 @@ class AlpamayoChillSupervisor:
         self._auth_mode = store.get_alpamayo_mode()
       if override_long_mode is None:
         self._long_mode = store.get_alpamayo_long_mode()
+      if override_confirm_go is None:
+        self._always_confirm_go = store.get_alpamayo_confirm_go()
 
   def _update_torque_shedding(self, lat_active: bool, steering_pressed: bool, eps_torque: float) -> float:
     if lat_active and not steering_pressed and abs(eps_torque) >= self.limits.torque_shed_eps_thresh:
@@ -483,10 +500,16 @@ class AlpamayoChillSupervisor:
     read_store_plan: bool = True,
     override_auth_mode: int | None = None,
     override_long_mode: int | None = None,
+    override_confirm_go: bool | None = None,
     write_status: bool = True,
   ) -> SupervisorDecision:
     """Evaluate 20 Hz rule-free VLA-physics decisions within user speed cap & ES 350 limits."""
-    self._poll_settings(now_s, override_auth_mode=override_auth_mode, override_long_mode=override_long_mode)
+    self._poll_settings(
+      now_s,
+      override_auth_mode=override_auth_mode,
+      override_long_mode=override_long_mode,
+      override_confirm_go=override_confirm_go,
+    )
 
     # Hard upper speed cap is STRICTLY owned by the user (cruise set speed, or SLC w/wo offset if enabled)
     user_v_cap = max(0.0, float(v_cruise))
@@ -508,6 +531,8 @@ class AlpamayoChillSupervisor:
       self._forcing_stop_active = False
       self._forcing_stop_dist_m = 0.0
       self._confirm_to_go_holding = False
+      self._stop_hold_requires_confirm = False
+      self._stop_release_timer = 0.0
       self._stop_confirm_timer = 0.0
       self._vla_speed_hold = False
       self._vla_release_timer = 0.0
@@ -713,8 +738,32 @@ class AlpamayoChillSupervisor:
         self._driver_stop_override = False
     else:
       if self._confirm_to_go_holding:
-        self._forcing_stop_active = True
-        self._forcing_stop_dist_m = 0.0
+        # Update whether confirmation is mandatory (blocked lane or user enabled Always Confirm)
+        if lat_departure_active or self._always_confirm_go:
+          self._stop_hold_requires_confirm = True
+        # Auto-Go on Green: when fresh VLA clearly accelerates straight forward (>= 0.45s),
+        # smoothly release red-light standstill hold automatically without requiring a tap!
+        can_auto_release = (
+          not self._stop_hold_requires_confirm
+          and not needs_semantic_stop
+          and not lat_departure_active
+          and kin.vla_accelerating
+        )
+        if can_auto_release:
+          self._stop_release_timer += self.dt
+          if self._stop_release_timer >= 0.45:
+            self._confirm_to_go_holding = False
+            self._forcing_stop_active = False
+            self._forcing_stop_dist_m = 0.0
+            self._stop_release_timer = 0.0
+            self._vla_speed_hold = False
+          else:
+            self._forcing_stop_active = True
+            self._forcing_stop_dist_m = 0.0
+        else:
+          self._stop_release_timer = 0.0
+          self._forcing_stop_active = True
+          self._forcing_stop_dist_m = 0.0
       elif needs_semantic_stop:
         # Instant trigger for urgent braking / blocked-lane stop; 0.25s filter for gentle stops
         confirm_thresh = 0.0 if (lat_departure_active or kin.min_accel_3s <= -1.8) else 0.25
@@ -734,6 +783,8 @@ class AlpamayoChillSupervisor:
             self._forcing_stop_dist_m = 0.0
           if standstill:
             self._confirm_to_go_holding = True
+            self._stop_hold_requires_confirm = bool(self._always_confirm_go or lat_departure_active)
+            self._stop_release_timer = 0.0
             self._forcing_stop_dist_m = 0.0
       else:
         self._stop_confirm_timer = 0.0
@@ -784,7 +835,7 @@ class AlpamayoChillSupervisor:
 
     eff_label = kin.label
     if self._confirm_to_go_holding:
-      eff_label = "STOPPED — TAP GAS/RES TO GO"
+      eff_label = "STOPPED — TAP GAS/RES TO GO" if self._stop_hold_requires_confirm else "STOPPED — WAITING FOR GREEN"
     elif cutout_active:
       eff_label = "CUT-OUT GUARD — HOLDING SPEED"
     elif eff_label == "CLEAR" and self._vla_speed_hold:
