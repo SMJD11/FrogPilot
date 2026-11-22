@@ -39,6 +39,9 @@ from openpilot.frogpilot.selfdrive.modeld.tinygrad.runners.tinygrad_helpers impo
 from openpilot.frogpilot.selfdrive.modeld.tinygrad.runners.v7_runner import ModelStateV7
 
 from openpilot.frogpilot.common import frogpilot_paths, frogpilot_utilities, frogpilot_variables
+from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
+from openpilot.frogpilot.jetlink.alpamayo_client import AlpamayoCoPilot
+from openpilot.frogpilot.jetlink.warp import register_vision_buf
 
 
 PROCESS_NAME = "frogpilot.selfdrive.modeld.tinygrad.tinygrad_modeld"
@@ -374,18 +377,18 @@ def main(demo=False):
 
   cloudlog.warning("tinygrad_modeld init")
 
-  config_realtime_process(7, 54)
-
   st = time.monotonic()
   cloudlog.warning("setting up CL context")
   cl_context = CLContext()
   cloudlog.warning("CL context ready; loading model")
   if v7_model:
-    model = ModelStateV7(cl_context, model_name, model_version)
+    raw_small_model = ModelStateV7(cl_context, model_name, model_version)
   elif combined_model:
-    model = CombinedModelState(cl_context, model_name)
+    raw_small_model = CombinedModelState(cl_context, model_name)
   else:
-    model = ModelState(cl_context, model_name)
+    raw_small_model = ModelState(cl_context, model_name)
+  small_model = jetlink_adapter.SmallModelBridge(raw_small_model, cl_context)
+  model = small_model
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, tinygrad_modeld starting")
 
   # visionipc clients
@@ -411,10 +414,21 @@ def main(demo=False):
   if use_extra_client:
     cloudlog.warning(f"connected extra cam with buffer size: {vipc_client_extra.buffer_len} ({vipc_client_extra.width} x {vipc_client_extra.height})")
 
+  # JetLink attach BEFORE going realtime so GPU/join worker threads never inherit SCHED_FIFO 54 on core 7
+  HOOKS = jetlink_adapter.hooks()
+  if HOOKS.prepare(False):
+    model = HOOKS.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
+  jetlink_attached = model is not small_model
+
+  # Alpamayo 2 Edge async VLA co-pilot (runs off the realtime core on its own background thread)
+  alpamayo = AlpamayoCoPilot(log=cloudlog)
+
+  config_realtime_process(7, 54)
+
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry", "frogpilotModelV2"])
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl", "liveDelay", "frogpilotPlan",
-                  "controlsState"])
+                  "controlsState", "navInstruction"])
 
   publish_state = PublishState()
   params = Params()
@@ -444,7 +458,8 @@ def main(demo=False):
 
   DH = DesireHelper()
 
-  while True:
+  try:
+   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
     while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
       buf_main = vipc_client_main.recv()
@@ -515,29 +530,59 @@ def main(demo=False):
     if prepare_only:
       cloudlog.error(f"skipping model eval. Dropped {vipc_dropped_frames} frames")
 
-    bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
-    transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
+    if jetlink_attached:
+      register_vision_buf(buf_main)
+      if buf_extra is not buf_main:
+        register_vision_buf(buf_extra)
+    bufs = {'img': buf_main, 'big_img': buf_extra}
+    transforms = {'img': model_transform_main, 'big_img': model_transform_extra}
     lat_action_t = lat_delay + DT_MDL + action_delay
     long_action_t = long_delay + DT_MDL + action_delay
+    desire_key = getattr(small_model, "desire_type", "desire")
     inputs:dict[str, np.ndarray] = {
-      model.desire_type: vec_desire,
+      desire_key: vec_desire,
       'traffic_convention': traffic_convention,
-      **({'lateral_control_params': lateral_control_params} if model.use_lateral_control_params else {}),
+      **({'lateral_control_params': lateral_control_params} if small_model.use_lateral_control_params else {}),
       "action_t": np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
 
+    small_model.prepare_only = prepare_only
+    model.frame_drop_ratio = frame_drop_ratio
     mt1 = time.perf_counter()
-    model_output = model.run(bufs, transforms, inputs, prepare_only)
+    model_output = model.run(bufs, transforms, inputs)
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
 
+    if HOOKS.handed_over(model):
+      run_count = 0
+      frame_dropped_filter.x = 0.
+      frame_drop_ratio = 0.
+      cloudlog.event("jetlinkHandover", state=HOOKS.state(model), handovers=getattr(model, "handovers", 0))
+
     if model_output is not None:
+      now_mono = time.monotonic()
+      pose_yaw_rate_frd = float(model_output["pose"][0, 5]) if "pose" in model_output else 0.0
+      alpamayo.submit(
+        now_s=now_mono,
+        frame_id=meta_main.frame_id,
+        buf_main=buf_main,
+        buf_extra=buf_extra,
+        v_ego=v_ego,
+        a_ego=float(sm["carState"].aEgo),
+        yaw_rate_flu=-pose_yaw_rate_frd,
+        steering_angle_deg=float(sm["carState"].steeringAngleDeg),
+        desire=int(desire),
+        nav_msg=sm["navInstruction"] if sm.seen["navInstruction"] else None,
+      )
+      jetlink_big_active = bool(getattr(model, "chestnut", False))
+      model_output = alpamayo.apply(model_output, now_mono, v_ego, jetlink_big_active=jetlink_big_active)
+
       modelv2_send = messaging.new_message('modelV2')
       frogpilot_modelv2_send = messaging.new_message('frogpilotModelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')
 
-      if not sm["carControl"].latActive and combined_model:
+      if not sm["carControl"].latActive and (combined_model or jetlink_big_active):
         prev_action.desiredCurvature = sm["controlsState"].curvature
 
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
@@ -568,6 +613,10 @@ def main(demo=False):
 
     # Update FrogPilot variables
     frogpilot_toggles = frogpilot_variables.get_frogpilot_toggles(sm)
+  finally:
+    alpamayo.close()
+    if hasattr(model, "close"):
+      model.close()
 
 if __name__ == "__main__":
   try:

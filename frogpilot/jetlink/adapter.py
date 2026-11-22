@@ -1,0 +1,368 @@
+"""FrogPilot 0.9.7 (NTS-Oct31) adapter to jetlink.openpilot (API v4).
+
+IMPORTANT: Top-level imports MUST remain standard library only. `manager`
+imports this module to build its process list, and `jetlinkd` runs it as the
+resident USB gadget owner (verified by `jetlink.openpilot.testing.check_adapter`).
+"""
+from __future__ import annotations
+
+import functools
+import os
+from pathlib import Path
+
+API = 4
+OWNER = "jetlinkd"
+UNSUPPORTED = "Jetlink requires a comma 3 or comma 3X"
+
+
+def supported_device(device_type: str | None = None) -> bool:
+  if device_type is None:
+    try:
+      from openpilot.system.hardware import HARDWARE
+      device_type = HARDWARE.get_device_type()
+    except Exception:
+      return False
+  return device_type in ("tici", "tizi", "mici")
+
+
+def link_on() -> bool:
+  """Read JetlinkLink directly as a file so it works with no jetlink or Params loaded."""
+  prefix = os.environ.get("OPENPILOT_PREFIX", "")
+  root = os.environ.get("PARAMS_ROOT") or (
+    "/data/params" if os.path.isfile("/AGNOS") else os.path.expanduser(f"~/.comma{prefix}/params")
+  )
+  try:
+    with open(os.path.join(root, prefix or "d", "JetlinkLink")) as f:
+      return f.read().strip() in ("1", "2")
+  except OSError:
+    return False
+
+
+def _cloudlog():
+  try:
+    from openpilot.common.swaglog import cloudlog
+    return cloudlog
+  except Exception:
+    import logging
+
+    class _FallbackLog:
+      def __init__(self):
+        self._l = logging.getLogger("frogpilot.jetlink")
+
+      def debug(self, msg, *a, **kw): self._l.debug(msg, *a, **kw)
+      def info(self, msg, *a, **kw): self._l.info(msg, *a, **kw)
+      def warning(self, msg, *a, **kw): self._l.warning(msg, *a, **kw)
+      def error(self, msg, *a, **kw): self._l.error(msg, *a, **kw)
+      def exception(self, msg, *a, **kw): self._l.exception(msg, *a, **kw)
+      def event(self, name, **fields): self._l.info("%s %s", name, fields)
+
+    return _FallbackLog()
+
+
+@functools.cache
+def _adapter_class():
+  from jetlink.openpilot.interface import Keys, ModelFace, OwnerConfig
+  from jetlink.openpilot.stock import Stock
+  from openpilot.frogpilot.jetlink import store
+
+  class FrogPilotAdapter(Stock):
+    """Jetlink Openpilot adapter tailored for prebuilt FrogPilot 0.9.7 (NTS-Oct31)."""
+
+    ADAPTER_MODULE = "openpilot.frogpilot.jetlink.adapter"
+    KEYS = Keys(
+      link=store.KEY_JETLINK_LINK,
+      offroad=store.KEY_IS_OFFROAD,
+      progress=store.KEY_JETLINK_PROGRESS,
+      spec=store.KEY_JETLINK_SPEC,
+      big_model=store.KEY_JETLINK_MODEL,
+      charge_phone=store.KEY_JETLINK_CHARGE_PHONE,
+    )
+    # FrogPilot 0.9.7 uses `controlsState` (not 0.11's `selfdriveState`) plus
+    # `frogpilotCarState` for Always-On Lateral (AOL) arming/engagement safety.
+    IN_CONTROL_SERVICES = ("carState", "carControl", "controlsState", "frogpilotCarState")
+
+    def params_dir(self) -> Path:
+      return store.params_dir()
+
+    @functools.cached_property
+    def log(self):
+      return _cloudlog()
+
+    def get(self, key: str):
+      try:
+        return store.get_value(key, self.params_dir())
+      except Exception:
+        return None
+
+    def put(self, key: str, value, *, block: bool = False) -> None:
+      store.put_value(key, value, block=block, directory=self.params_dir())
+
+    def remove(self, key: str) -> None:
+      store.remove_key(key, directory=self.params_dir())
+
+    def camera(self) -> tuple[int, int, int, int]:
+      from openpilot.common.transformations.camera import _ar_ox_config, _os_config
+      from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE
+      from openpilot.system.hardware import HARDWARE
+
+      cam = _os_config.fcam if HARDWARE.get_device_type() == "mici" else _ar_ox_config.fcam
+      return cam.width, cam.height, *MEDMODEL_INPUT_SIZE
+
+    def warp_path(self, cam_w: int, cam_h: int, model_w: int, model_h: int) -> Path:
+      # FrogPilot uses `model_warp()` (OpenCL DrivingModelFrame / CPU fallback)
+      # rather than openpilot 0.11's tinygrad warp pickle. JetLink's offroad
+      # `Warps.built()` still checks `warp_path().is_file()` (interface.py), so
+      # point to our warp module sentinel file.
+      return self.basedir / "frogpilot" / "jetlink" / "warp.py"
+
+    def model_root(self) -> Path:
+      from openpilot.system.hardware.hw import Paths
+      return Path("/data/media/0/models") if store.is_agnos() else Path(Paths.comma_home()) / "media" / "0" / "models"
+
+    def parser(self):
+      from openpilot.frogpilot.jetlink.parser import JetlinkParser
+      return JetlinkParser(ignore_missing=True)
+
+    def model_constants(self):
+      from openpilot.frogpilot.selfdrive.modeld.tinygrad.constants import ModelConstants
+      return ModelConstants
+
+    def action_function(self):
+      from openpilot.frogpilot.selfdrive.modeld.tinygrad.tinygrad_modeld import get_action_from_model
+      return get_action_from_model
+
+    def model_face(self) -> ModelFace:
+      from openpilot.frogpilot.common.frogpilot_variables import LAT_SMOOTH_SECONDS
+      from openpilot.frogpilot.selfdrive.modeld.tinygrad.constants import ModelConstants
+      from openpilot.frogpilot.selfdrive.modeld.tinygrad.tinygrad_modeld import LONG_SMOOTH_SECONDS
+
+      return ModelFace(
+        parser=self.parser,
+        frame_size=lambda w, h: (w * h * 3) // 2,
+        desire_len=ModelConstants.DESIRE_LEN,
+        constants=self.model_constants(),
+        lat_smooth_seconds=LAT_SMOOTH_SECONDS,
+        long_smooth_seconds=LONG_SMOOTH_SECONDS,
+        get_action_from_model=self.action_function(),
+      )
+
+    def engaged(self, sm) -> bool:
+      """Return True if openpilot cruise OR FrogPilot Always-On Lateral is active or armed."""
+      cc = sm["carControl"]
+      if getattr(cc, "enabled", False) or getattr(cc, "latActive", False) or getattr(cc, "longActive", False):
+        return True
+      cs = sm["controlsState"]
+      if getattr(cs, "enabled", False) or getattr(cs, "active", False):
+        return True
+      fp_cs = sm["frogpilotCarState"]
+      if getattr(fp_cs, "alwaysOnLateralEnabled", False) or getattr(fp_cs, "alwaysOnLateralAllowed", False):
+        return True
+      return False
+
+    def in_control(self) -> bool:
+      """Override Stock.in_control() for 0.9.7's top-level `cereal.messaging` import path."""
+      import time
+      from jetlink.openpilot.stock import RETRY_S
+
+      try:
+        if self._sm is None:
+          if time.monotonic() < self._sm_after:
+            return True
+          self._sm_after = time.monotonic() + RETRY_S
+          import cereal.messaging as messaging
+          self._sm = messaging.SubMaster(list(self.IN_CONTROL_SERVICES))
+        services = self.IN_CONTROL_SERVICES
+        self._sm.update(0)
+        result = not (self._sm.all_alive(services) and self._sm.all_valid(services)) or self.engaged(self._sm)
+      except Exception as e:
+        text = f"{type(e).__name__}: {e}"
+        if self._in_control_error != text:
+          self._in_control_error = text
+          try:
+            self.log.error("jetlink: in_control() failed: %s", text)
+          except Exception:
+            pass
+        return True
+      self._in_control_error = None
+      return bool(result)
+
+    def model_warp(self, small, cam_w: int, cam_h: int, model_w: int, model_h: int):
+      from openpilot.frogpilot.jetlink.warp import FrogPilotFrameWarp
+
+      inner = getattr(small, "_inner", small)
+      cl_ctx = getattr(inner, "_cl_context", None)
+      return FrogPilotFrameWarp(cam_w, cam_h, model_w, model_h, cl_context=cl_ctx)
+
+    def small_reset(self, small):
+      """Zero FrogPilot ModelStateV7 (NTS), CombinedModelState, or ModelState history in place."""
+      inner = getattr(small, "_inner", small)
+
+      def reset():
+        prev_desire = getattr(inner, "prev_desire", None)
+        if prev_desire is not None:
+          prev_desire.fill(0)
+        numpy_inputs = getattr(inner, "numpy_inputs", None)
+        if isinstance(numpy_inputs, dict):
+          for arr in numpy_inputs.values():
+            arr.fill(0)
+        full_q = getattr(inner, "full_input_queues", None)
+        if full_q is not None and hasattr(full_q, "reset"):
+          full_q.reset()
+        full_curv = getattr(inner, "full_prev_desired_curv", None)
+        if full_curv is not None:
+          full_curv.fill(0)
+        states = getattr(inner, "states", None)
+        if isinstance(states, dict):
+          for tensor in states.values():
+            try:
+              tensor.assign(0).realize()
+            except Exception:
+              pass
+
+      return reset
+
+    @classmethod
+    def owner_config(cls) -> OwnerConfig:
+      from openpilot.common.basedir import BASEDIR
+
+      op = cls()
+      return OwnerConfig(
+        params_dir=op.params_dir(),
+        keys=op.keys,
+        chestnut_ids=cls.CHESTNUT_IDS,
+        adapter=cls.ADAPTER_MODULE,
+        cwd=Path(BASEDIR),
+        env={"PYTHONPATH": BASEDIR},
+        log_file=cls.OWNER_LOG,
+      )
+
+  return FrogPilotAdapter
+
+
+def adapter():
+  return _adapter_class()()
+
+
+def owner_config():
+  return _adapter_class().owner_config()
+
+
+def main():
+  _adapter_class().main()
+
+
+@functools.cache
+def hooks():
+  """Process-wide JetLink hook facade. Never raises."""
+  try:
+    from jetlink.openpilot.hooks import Hooks, Off
+  except Exception as e:
+    return _NoJetlink(f"jetlink is missing: {e}")
+  try:
+    if not supported_device():
+      return Off(UNSUPPORTED, link_on=link_on)
+    return Hooks(API, adapter, link_on=link_on, log=_cloudlog)
+  except Exception as e:
+    return Off(str(e), link_on=link_on)
+
+
+def should_run(started, params, CP, frogpilot_toggles=None) -> bool:
+  """Manager process predicate (accepts both 3-arg JetLink and 4-arg FrogPilot signatures)."""
+  return hooks().should_run(started, params, CP)
+
+
+def record_unavailable_reason(reason: str | None) -> None:
+  """Store/clear JetLink's offroad unavailable reason safely without touching params_pyx.so."""
+  try:
+    from openpilot.frogpilot.jetlink import store
+
+    if reason:
+      store.put_value(store.KEY_JETLINK_UNAVAILABLE, reason)
+    else:
+      store.remove_key(store.KEY_JETLINK_UNAVAILABLE)
+  except Exception:
+    pass
+
+
+class SmallModelBridge:
+  """Adapts FrogPilot 0.9.7 ModelState.run(..., prepare_only) to JetLink's SmallModel protocol.
+
+  JetLink's JoiningModelState calls `small.run(bufs, transforms, inputs, after_enqueue)`
+  where the 4th argument is an optional callback (not FrogPilot's `prepare_only` bool).
+  `tinygrad_modeld` sets `prepare_only` on this bridge before each frame, and registers
+  live VisionBufs so `FrogPilotFrameWarp` can use Adreno OpenCL when the remote big model
+  is driving.
+  """
+
+  def __init__(self, inner, cl_context=None):
+    self._inner = inner
+    self._cl_context = cl_context
+    self.prepare_only = False
+    self.lat_delay = 0.0
+    self.PLANPLUS_CONTROL = 1.0
+    self.vision_input_names = list(getattr(inner, "vision_input_names", ["img", "big_img"]))
+    self.desire_type = getattr(inner, "desire_type", "desire")
+    self.desire_key = self.desire_type
+    self.use_lateral_control_params = bool(getattr(inner, "use_lateral_control_params", False))
+
+  def __getattr__(self, name: str):
+    if name.startswith("_"):
+      raise AttributeError(name)
+    return getattr(self._inner, name)
+
+  def _remap_for_inner(self, bufs, transforms):
+    """Map canonical JetLink keys ('img', 'big_img') to inner model's keys (e.g. 'input_imgs', 'big_input_imgs')."""
+    names = getattr(self._inner, "vision_input_names", ["img", "big_img"])
+    if all(n in bufs for n in names):
+      return bufs, transforms
+    main_buf = bufs.get("img") or bufs.get("input_imgs") or next(iter(bufs.values()))
+    wide_buf = bufs.get("big_img") or bufs.get("big_input_imgs") or main_buf
+    main_tfm = transforms.get("img") if "img" in transforms else transforms.get("input_imgs", next(iter(transforms.values())))
+    wide_tfm = transforms.get("big_img") if "big_img" in transforms else transforms.get("big_input_imgs", main_tfm)
+    mapped_bufs = {n: wide_buf if "big" in n else main_buf for n in names}
+    mapped_tfms = {n: wide_tfm if "big" in n else main_tfm for n in names}
+    return mapped_bufs, mapped_tfms
+
+  def run(self, bufs, transforms, inputs, after_enqueue=None):
+    mapped_bufs, mapped_tfms = self._remap_for_inner(bufs, transforms)
+    result = self._inner.run(mapped_bufs, mapped_tfms, inputs, self.prepare_only)
+    if callable(after_enqueue):
+      after_enqueue()
+    return result
+
+
+class _NoJetlink:
+  """Fallback facade when jetlink_repo is missing or incompatible; matches jetlink.openpilot.hooks.Off."""
+
+  def __init__(self, why: str):
+    self._why = why
+
+  def should_run(self, started, params, CP, frogpilot_toggles=None) -> bool:
+    return False
+
+  def status(self):
+    return None
+
+  def reason(self) -> str | None:
+    return self._why if link_on() else None
+
+  def prepare(self, chestnut: bool) -> bool:
+    return False
+
+  def attach(self, model, small, cam_w: int, cam_h: int):
+    return model
+
+  def handed_over(self, model) -> bool:
+    return False
+
+  def state(self, model) -> str:
+    return "none"
+
+  def shutdown_step(self, should_shutdown: bool, reason: str = "") -> bool:
+    return should_shutdown
+
+  def runtime(self):
+    return None
+
+  def swap_events(self, tick_s: float):
+    return None

@@ -1,0 +1,186 @@
+"""Prebuilt-safe atomic file-backed parameter store for JetLink & Alpamayo.
+
+FrogPilot's compiled branches ship a prebuilt `common/params_pyx.so` whose
+compiled key table does not include JetLink or Alpamayo keys. Storing them as
+atomic files directly inside openpilot's params directory (`/data/params/d/` on
+AGNOS, `~/.comma<OPENPILOT_PREFIX>/params/<OPENPILOT_PREFIX or d>` elsewhere,
+or `PARAMS_ROOT`) matches `params.cc`'s exact on-disk layout so:
+  - `jetlink/comma/jetlink-root.sh boot /data/params/d/JetlinkLink` works natively
+  - `jetlink/openpilot/settings.py` (`FileParams`) reads them natively
+  - Zero C++ recompilation is needed on prebuilt FrogPilot branches.
+
+Standard library only (safe to import from manager and jetlinkd).
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+# JetLink keys (matching Stock.KEYS + big_model)
+KEY_JETLINK_LINK = "JetlinkLink"                 # INT: 0=off, 1=usb, 2=ios
+KEY_JETLINK_PROGRESS = "JetlinkProgress"         # JSON
+KEY_JETLINK_SPEC = "JetlinkSpec"                 # JSON
+KEY_JETLINK_CHARGE_PHONE = "JetlinkChargePhone"  # BOOL ("0"/"1")
+KEY_JETLINK_MODEL = "JetlinkModel"               # JSON ({sha256, displayName, ref})
+KEY_JETLINK_UNAVAILABLE = "JetlinkUnavailable"   # STR (offroad unavailable reason)
+KEY_IS_OFFROAD = "IsOffroad"                     # BOOL ("0"/"1")
+
+# Alpamayo 2 Edge VLA sidecar keys
+KEY_ALPAMAYO_MODE = "AlpamayoMode"               # INT: 0=off, 1=shadow, 2=long_assist, 3=full_plan
+KEY_ALPAMAYO_HOST = "AlpamayoHost"               # STR: "host:port" (e.g. "10.0.0.2:8765")
+KEY_ALPAMAYO_PRESET = "AlpamayoPreset"           # STR: "L4" (default), "L1", "L2", "A2"
+
+ALPAMAYO_MODES = ("off", "shadow", "long_assist", "full_plan")
+ALPAMAYO_PRESETS = ("L4", "L2", "L1", "A2")
+DEFAULT_ALPAMAYO_HOST = "192.168.43.1:8765"
+DEFAULT_ALPAMAYO_PRESET = "L4"
+
+JSON_KEYS = frozenset({
+  KEY_JETLINK_PROGRESS,
+  KEY_JETLINK_SPEC,
+  KEY_JETLINK_MODEL,
+})
+INT_KEYS = frozenset({
+  KEY_JETLINK_LINK,
+  KEY_ALPAMAYO_MODE,
+})
+BOOL_KEYS = frozenset({
+  KEY_JETLINK_CHARGE_PHONE,
+  KEY_IS_OFFROAD,
+})
+
+
+def is_agnos() -> bool:
+  return os.path.isfile("/AGNOS")
+
+
+def params_dir() -> Path:
+  """Return openpilot's active params directory, honoring PARAMS_ROOT & OPENPILOT_PREFIX."""
+  prefix = os.environ.get("OPENPILOT_PREFIX", "")
+  store = os.environ.get("PARAMS_ROOT")
+  if store is None:
+    store = "/data/params" if is_agnos() else os.environ.get("HOME", "") + "/.comma" + prefix + "/params"
+  return Path(store) / (prefix or "d")
+
+
+def alpamayo_runtime_path() -> Path:
+  """Volatile status file written by tinygrad_modeld's Alpamayo worker and read by The Pond."""
+  override = os.environ.get("ALPAMAYO_RUNTIME_PATH")
+  if override:
+    return Path(override)
+  if is_agnos() and os.path.isdir("/dev/shm"):
+    return Path("/dev/shm/alpamayo_runtime.json")
+  return Path(tempfile.gettempdir()) / f"alpamayo_runtime_{os.environ.get('OPENPILOT_PREFIX', 'd')}.json"
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, block: bool = False) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+  try:
+    with os.fdopen(fd, "wb") as f:
+      f.write(data)
+      f.flush()
+      if block:
+        os.fsync(f.fileno())
+    os.replace(tmp_name, path)
+  except Exception:
+    try:
+      os.unlink(tmp_name)
+    except OSError:
+      pass
+    raise
+
+
+def read_raw(key: str, directory: Path | None = None) -> bytes | None:
+  try:
+    return (directory or params_dir()).joinpath(key).read_bytes()
+  except OSError:
+    return None
+
+
+def get_value(key: str, directory: Path | None = None) -> Any:
+  """Read and decode a key according to its schema; returns None if missing/malformed."""
+  raw = read_raw(key, directory)
+  if raw is None:
+    return None
+  if key in JSON_KEYS:
+    try:
+      return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+      return None
+  if key in INT_KEYS:
+    try:
+      return int(raw.strip())
+    except ValueError:
+      return None
+  if key in BOOL_KEYS:
+    return raw.strip() in (b"1", b"true", b"True")
+  try:
+    return raw.decode("utf-8")
+  except UnicodeDecodeError:
+    return raw
+
+
+def put_value(key: str, value: Any, *, block: bool = False, directory: Path | None = None) -> None:
+  """Atomically serialize and store a key in params_dir()."""
+  if isinstance(value, bool):
+    data = b"1" if value else b"0"
+  elif isinstance(value, int):
+    data = str(value).encode("ascii")
+  elif isinstance(value, (dict, list)):
+    data = json.dumps(value, separators=(",", ":")).encode("utf-8")
+  elif isinstance(value, bytes):
+    data = value
+  elif isinstance(value, str):
+    data = value.encode("utf-8")
+  else:
+    data = json.dumps(value, separators=(",", ":")).encode("utf-8")
+  _atomic_write_bytes((directory or params_dir()).joinpath(key), data, block=block)
+
+
+def remove_key(key: str, directory: Path | None = None) -> None:
+  try:
+    (directory or params_dir()).joinpath(key).unlink()
+  except FileNotFoundError:
+    pass
+
+
+def get_jetlink_mode(directory: Path | None = None) -> int:
+  val = get_value(KEY_JETLINK_LINK, directory)
+  return val if isinstance(val, int) and val in (0, 1, 2) else 0
+
+
+def get_alpamayo_mode(directory: Path | None = None) -> int:
+  val = get_value(KEY_ALPAMAYO_MODE, directory)
+  return val if isinstance(val, int) and 0 <= val < len(ALPAMAYO_MODES) else 0
+
+
+def get_alpamayo_host(directory: Path | None = None) -> str:
+  val = get_value(KEY_ALPAMAYO_HOST, directory)
+  if isinstance(val, str) and val.strip():
+    return val.strip()
+  return DEFAULT_ALPAMAYO_HOST
+
+
+def get_alpamayo_preset(directory: Path | None = None) -> str:
+  val = get_value(KEY_ALPAMAYO_PRESET, directory)
+  if isinstance(val, str) and val.strip() in ALPAMAYO_PRESETS:
+    return val.strip()
+  return DEFAULT_ALPAMAYO_PRESET
+
+
+def write_alpamayo_runtime(payload: dict[str, Any]) -> None:
+  try:
+    _atomic_write_bytes(alpamayo_runtime_path(), json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+  except OSError:
+    pass
+
+
+def read_alpamayo_runtime() -> dict[str, Any] | None:
+  try:
+    return json.loads(alpamayo_runtime_path().read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError):
+    return None

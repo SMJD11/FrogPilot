@@ -16,7 +16,7 @@ from openpilot.system import sentry
 from openpilot.system.hardware import HARDWARE, PC
 
 from openpilot.frogpilot.common import frogpilot_paths, frogpilot_utilities, frogpilot_variables
-from openpilot.frogpilot.system.the_pond import (backups, dashcam, device, discovery, doors, home, keys, maps, models, navigation, screen_recordings, search,
+from openpilot.frogpilot.system.the_pond import (backups, dashcam, device, discovery, doors, home, jetlink, keys, maps, models, navigation, screen_recordings, search,
                                                  software, tailscale, theme_maker, themes, toggles, tools, utilities, vehicle)
 
 API_VERSION = 1
@@ -280,6 +280,7 @@ def create_app():
   app.add_routes(device.routes)
   app.add_routes(doors.routes)
   app.add_routes(home.routes)
+  app.add_routes(jetlink.routes)
   app.add_routes(keys.routes)
   app.add_routes(maps.routes)
   app.add_routes(models.routes)

@@ -3,9 +3,10 @@ import os
 from cereal import car
 from openpilot.common.params import Params
 from openpilot.system.hardware import PC, TICI
-from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
+from openpilot.system.manager.process import PythonProcess, RestartingPythonProcess, NativeProcess, DaemonProcess
 
 from openpilot.frogpilot.common import frogpilot_paths, frogpilot_utilities
+from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 
@@ -148,6 +149,7 @@ procs = [
                 f"--socket={frogpilot_paths.TAILSCALE_SOCKET_PATH}", f"--statedir={frogpilot_paths.TAILSCALE_STATE_PATH}"], run_tailscale),
   PythonProcess("the_pond", "frogpilot.system.the_pond.the_pond", always_run),
   PythonProcess("tinygrad_modeld", "frogpilot.selfdrive.modeld.tinygrad.tinygrad_modeld", run_tinygrad_modeld),
+  RestartingPythonProcess(jetlink_adapter.OWNER, "openpilot.frogpilot.jetlink.adapter", jetlink_adapter.should_run),
 ]
 
 managed_processes = {p.name: p for p in procs}

@@ -26,6 +26,9 @@ from openpilot.system.hardware.fan_controller import TiciFanController
 from openpilot.system.version import terms_version, training_version
 
 from openpilot.frogpilot.common import frogpilot_variables
+from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
+
+JETLINK_SHUTDOWN_CAP_S = 30.
 
 ThermalStatus = log.DeviceState.ThermalStatus
 NetworkType = log.DeviceState.NetworkType
@@ -212,6 +215,10 @@ def hardware_thread(end_event, hw_queue) -> None:
   # FrogPilot variables
   frogpilot_toggles = frogpilot_variables.get_frogpilot_toggles()
 
+  jetlink_hooks = jetlink_adapter.hooks()
+  jetlink_reason_prev: str | None = None
+  shutdown_since: float | None = None
+
   force_onroad_cleared_count = 0
   force_onroad_cleared_time = 0.
 
@@ -318,6 +325,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     startup_conditions["completed_training"] = params.get("CompletedTrainingVersion") == training_version
     startup_conditions["not_driver_view"] = not params.get_bool("IsDriverViewEnabled")
     startup_conditions["not_taking_snapshot"] = not params.get_bool("IsTakingSnapshot")
+    startup_conditions["not_powering_off"] = shutdown_since is None
 
     # must be at an engageable thermal band to go onroad
     startup_conditions["device_temp_engageable"] = thermal_status < ThermalStatus.red
@@ -419,10 +427,19 @@ def hardware_thread(end_event, hw_queue) -> None:
     statlog.sample("som_power_draw", som_power_draw)
     msg.deviceState.somPowerDrawW = som_power_draw
 
-    # Check if we need to shut down
-    if power_monitor.should_shutdown(onroad_conditions["ignition"], in_car, unforced_off_ts, started_seen, frogpilot_toggles):
+    # Check if we need to shut down (coordinate clean Jetson power-off via JetLink, capped at 30s)
+    should_shutdown = power_monitor.should_shutdown(onroad_conditions["ignition"], in_car, unforced_off_ts, started_seen, frogpilot_toggles)
+    if should_shutdown and shutdown_since is None:
+      shutdown_since = time.monotonic()
+    capped = shutdown_since is not None and time.monotonic() - shutdown_since > JETLINK_SHUTDOWN_CAP_S
+    if jetlink_hooks.shutdown_step(should_shutdown, f"offroad since {off_ts}") or capped:
       cloudlog.warning(f"shutting device down, offroad since {off_ts}")
       params.put_bool("DoShutdown", True)
+
+    jetlink_reason = jetlink_hooks.reason()
+    if jetlink_reason != jetlink_reason_prev:
+      jetlink_reason_prev = jetlink_reason
+      jetlink_adapter.record_unavailable_reason(jetlink_reason)
 
     msg.deviceState.started = started_ts is not None
     msg.deviceState.startedMonoTime = int(1e9*(started_ts or 0))
