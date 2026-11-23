@@ -660,8 +660,138 @@ def test_16_red_light_auto_go_on_green_vs_blocked_and_confirm_toggle():
   print("  [PASS] 16. Red light auto-went smoothly on green (0 taps); optional confirm_go=True still holds")
 
 
+# ---------------------------------------------------------------------------
+# 17. ES 350 turn-angle clamping (<= 220 deg LKA, <= 88 deg LTA, <= 76 deg/s, <= 1.55 m/s^2)
+# ---------------------------------------------------------------------------
+def test_17_es350_turn_angle_and_rate_clamping():
+  from openpilot.frogpilot.jetlink.alpamayo_supervisor import (
+    ES350Limits,
+    clamp_trajectory_to_es350_limits,
+  )
+
+  lim = ES350Limits()
+  # Case A: Tight 6.5 m curb turn (demands ~380 deg steering wheel -> MUST clamp & flag assist!)
+  r_tight = 6.5
+  v_tight = 4.5
+  t_arr = np.arange(0, 64, dtype=np.float64) * 0.1
+  s_arr = v_tight * t_arr
+  yaw_tight = np.minimum(s_arr / r_tight, math.pi / 2.0)
+  x_tight = r_tight * np.sin(yaw_tight)
+  y_tight = r_tight * (1.0 - np.cos(yaw_tight))
+
+  res_lka = clamp_trajectory_to_es350_limits(x_tight, y_tight, yaw_tight, v_tight, lim, lta_angle_mode=False)
+  assert res_lka.raw_peak_steer_deg > 280.0, f"expected >280 deg raw, got {res_lka.raw_peak_steer_deg}"
+  assert res_lka.clamped_peak_steer_deg <= lim.max_steer_angle_deg + 1e-6
+  assert res_lka.clamped_peak_rate_deg_s <= lim.max_steer_rate_deg_s + 1e-6
+  assert res_lka.clamped_peak_lat_accel_mps2 <= lim.max_lat_accel_mps2 + 0.05
+  assert res_lka.assist_steer_needed is True and res_lka.within_es350_limits is False
+
+  res_lta = clamp_trajectory_to_es350_limits(x_tight, y_tight, yaw_tight, v_tight, lim, lta_angle_mode=True)
+  assert res_lta.clamped_peak_steer_deg <= lim.max_lta_angle_deg + 1e-6
+  assert res_lta.clamped_peak_rate_deg_s <= lim.max_steer_rate_deg_s + 1e-6
+
+  # Case B: Normal 15 m US multi-lane intersection turn at 5.0 m/s (~170 deg wheel -> ES 350 safe!)
+  r_norm = 15.0
+  v_norm = 4.8
+  s_norm = v_norm * t_arr
+  yaw_norm = np.minimum(s_norm / r_norm, math.pi / 2.0)
+  x_norm = r_norm * np.sin(yaw_norm)
+  y_norm = r_norm * (1.0 - np.cos(yaw_norm))
+  res_norm = clamp_trajectory_to_es350_limits(x_norm, y_norm, yaw_norm, v_norm, lim, lta_angle_mode=False)
+  assert res_norm.within_es350_limits is True and res_norm.assist_steer_needed is False
+  assert res_norm.clamped_peak_steer_deg <= lim.max_steer_angle_deg + 1e-6
+  assert res_norm.clamped_peak_rate_deg_s <= lim.max_steer_rate_deg_s + 1e-6
+  print(
+    f"  [PASS] 17. ES 350 turn-angle clamp: 6.5m raw {res_lka.raw_peak_steer_deg:.0f}° -> LKA {res_lka.clamped_peak_steer_deg:.0f}° / "
+    f"LTA {res_lta.clamped_peak_steer_deg:.0f}° (rate {res_lka.clamped_peak_rate_deg_s:.1f}°/s <= 76); 15m turn fits ES 350 ({res_norm.clamped_peak_steer_deg:.0f}°)"
+  )
+
+
+# ---------------------------------------------------------------------------
+# 18. Nav-turn lateral handoff + suppression of blocked-lane shift alert during nav turns
+# ---------------------------------------------------------------------------
+def test_18_nav_turn_lateral_handoff_and_shift_suppression():
+  from openpilot.frogpilot.jetlink.alpamayo_fusion import AlpamayoPrediction, MODE_LONG_ASSIST, fuse_model_output
+  from openpilot.frogpilot.selfdrive.modeld.tinygrad.constants import ModelConstants
+
+  sup = AlpamayoChillSupervisor()
+  t = 1500.0
+  # Build a physically smooth 90° left-turn trajectory (arc R=15m into straight exit, v=5.0m/s)
+  r_turn, v_turn = 15.0, 5.0
+  t_arr = (np.arange(64, dtype=np.float64) + 1.0) * 0.1
+  s_arc = v_turn * t_arr
+  s_90 = r_turn * (math.pi / 2.0)
+  yaw_mag = np.minimum(s_arc / r_turn, math.pi / 2.0)
+  x_frd = np.where(s_arc <= s_90, r_turn * np.sin(yaw_mag), r_turn)
+  y_frd = np.where(s_arc <= s_90, -r_turn * (1.0 - np.cos(yaw_mag)), -(r_turn + (s_arc - s_90)))
+  yaw_frd = -yaw_mag
+  pkt_nav = {
+    "frame_id": 50,
+    "capture_mono_s": t - 0.2,
+    "received_mono_s": t - 0.1,
+    "latency_ms": 540.0,
+    "preset": "A2",
+    "nav_text": "Turn left in 12m",
+    "cot_text": "",
+    "should_stop": False,
+    "min_accel": -0.3,
+    "nts_lat_div_3s_m": -5.2,  # Sharp Cheddar wants straight while nav turns left!
+    "traj_x_frd": x_frd.tolist(),
+    "traj_y_frd": y_frd.tolist(),
+    "traj_yaw_frd": yaw_frd.tolist(),
+  }
+
+  for i in range(10):  # 0.5s
+    dec = sup.update(
+      now_s=t + i * 0.05, v_ego=v_turn, v_cruise=35 * MPH_TO_MS, enabled=True, long_active=True,
+      plan_pkt=pkt_nav, read_store_plan=False,
+      override_auth_mode=AUTH_LONG_ASSIST, override_long_mode=LONG_MODE_CHILL,
+      override_confirm_go=False, override_nav_turn_lat=True, write_status=False,
+    )
+  assert dec.nav_turn_active is True and dec.nav_turn_dir == "left"
+  assert dec.lane_change_recommendation == "none", f"Blocked-lane LC alert falsely fired during nav turn: {dec.lane_change_recommendation}"
+  assert "PATH SHIFT" not in dec.kinematics.label
+  assert dec.nav_lat_blend_alpha > 0.9
+  assert dec.nav_desired_curvature is not None and dec.nav_desired_curvature < -0.01
+  assert dec.es350_steer_angle_deg <= 220.0 and dec.es350_steer_rate_deg_s <= 76.0
+
+  # Verify fuse_model_output: straight nav leaves Sharp Cheddar lateral 100% untouched; turn nav blends safely!
+  nts_plan = np.zeros((1, ModelConstants.IDX_N, ModelConstants.PLAN_WIDTH), dtype=np.float32)
+  t_idxs = np.asarray(ModelConstants.T_IDXS, dtype=np.float32)
+  nts_plan[0, :, 0] = v_turn * t_idxs
+  nts_plan[0, :, 3] = v_turn
+  nts_out = {"plan": nts_plan, "action": np.array([[0.0, 0.0]], dtype=np.float32), "desired_curvature": np.array([[0.0]], dtype=np.float32)}
+
+  # FLU (+Y left, +yaw left)
+  traj_flu = np.stack([x_frd, -y_frd, np.zeros_like(x_frd)], axis=-1).astype(np.float32)
+  yaw_flu = (-yaw_frd).astype(np.float32)
+  pred_straight = AlpamayoPrediction(51, t - 0.2, t - 0.1, 540.0, "A2", traj_flu, yaw_flu, "", False, 0.0, nav_text="Continue straight along our route")
+  fused_s, tel_s = fuse_model_output(nts_out, pred_straight, MODE_LONG_ASSIST, t, v_turn, nav_turn_lateral_enabled=True)
+  assert tel_s["nav_turn_active"] is False
+  assert float(np.max(np.abs(fused_s["plan"][0, :, 1]))) == 0.0, "Straight nav modified comma lateral plan!"
+  assert float(fused_s["action"][0, 0]) == 0.0
+
+  # Ramp-in from straight (prev_steer_deg=0): starts turning left gently while strictly obeying <= 76 deg/s!
+  pred_turn = AlpamayoPrediction(52, t - 0.2, t - 0.1, 540.0, "A2", traj_flu, yaw_flu, "", False, 0.0, nav_text="Turn left in 12m")
+  fused_t, tel_t = fuse_model_output(nts_out, pred_turn, MODE_LONG_ASSIST, t, v_turn, nav_turn_lateral_enabled=True, nav_lat_alpha=1.0, prev_steer_deg=0.0)
+  assert tel_t["nav_turn_active"] is True and tel_t["nav_turn_dir"] == "left"
+  assert float(fused_t["plan"][0, 15, 1]) < -0.5, "Nav turn did not steer left!"
+  assert float(fused_t["desired_curvature"][0, 0]) < -0.003
+  assert float(fused_t["action"][0, 0]) < -0.08
+  assert tel_t["es350_steer_angle_deg"] <= 220.0 and tel_t["es350_steer_rate_deg_s"] <= 76.0
+
+  # Mid-turn continuity (prev_steer_deg=-120 deg): delivers full safe ES 350 turn curvature!
+  fused_mid, tel_mid = fuse_model_output(nts_out, pred_turn, MODE_LONG_ASSIST, t, v_turn, nav_turn_lateral_enabled=True, nav_lat_alpha=1.0, prev_steer_deg=-120.0)
+  assert float(fused_mid["desired_curvature"][0, 0]) < -0.04, f"Mid-turn curvature too weak: {fused_mid['desired_curvature'][0,0]}"
+  assert tel_mid["es350_steer_angle_deg"] <= 220.0 and tel_mid["es350_steer_rate_deg_s"] <= 76.0
+  print(
+    f"  [PASS] 18. Nav-turn handoff: straight keeps 100% Cheddar steer; ramp-in ({fused_t['desired_curvature'][0,0]:+.4f}) "
+    f"-> mid-turn ({fused_mid['desired_curvature'][0,0]:+.4f}, sw={tel_mid['es350_steer_angle_deg']:.0f}°, rate={tel_mid['es350_steer_rate_deg_s']:.1f}°/s, shift-alert suppressed)"
+  )
+
+
 def main():
-  print("Running Rule-Free VLA-Physics ES 350 Chill + Alpamayo Mac Suite (16 tests)...")
+  print("Running Rule-Free VLA-Physics ES 350 Chill + Alpamayo Mac Suite (18 tests)...")
   for fn in (
     test_1_strict_cot_invariance_no_hardcoded_rules,
     test_2_user_and_slc_own_hard_upper_speed_cap,
@@ -679,9 +809,11 @@ def main():
     test_14_highway_yaw_jitter_uncapped,
     test_15_store_and_pond_contract,
     test_16_red_light_auto_go_on_green_vs_blocked_and_confirm_toggle,
+    test_17_es350_turn_angle_and_rate_clamping,
+    test_18_nav_turn_lateral_handoff_and_shift_suppression,
   ):
     fn()
-  print("\nALL 16/16 RULE-FREE VLA-PHYSICS ES 350 TESTS PASSED!")
+  print("\nALL 18/18 RULE-FREE VLA-PHYSICS ES 350 TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,11 @@ from typing import Any
 
 import numpy as np
 
+from openpilot.frogpilot.jetlink.alpamayo_supervisor import (
+  ES350Limits,
+  clamp_trajectory_to_es350_limits,
+  parse_nav_turn_intent,
+)
 from openpilot.frogpilot.selfdrive.modeld.tinygrad.constants import ModelConstants, Plan
 
 ALPAMAYO_DT = 0.1           # 10 Hz waypoints (64 steps = 6.4 s)
@@ -58,6 +63,7 @@ class AlpamayoPrediction:
   cot_text: str
   should_stop: bool
   min_accel: float
+  nav_text: str = ""
 
 
 def flu_to_frd(xyz_flu: np.ndarray, yaw_flu: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -205,11 +211,22 @@ def fuse_model_output(
   mode: int,
   now_s: float,
   v_ego: float,
+  *,
+  nav_turn_lateral_enabled: bool = True,
+  nav_lat_alpha: float = 1.0,
+  prev_steer_deg: float = 0.0,
+  lta_angle_mode: bool = False,
+  limits: ES350Limits | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
-  """Fuse Alpamayo prediction into NTS `model_output` according to `mode`.
+  """Fuse Alpamayo prediction into NTS/Cheddar `model_output` according to `mode`.
 
-  Returns `(output_dict, telemetry_dict)`. Never mutates `nts_output` in place;
-  falls back instantaneously to pure `nts_output` on any validation error.
+  - In `MODE_LONG_ASSIST`:
+      * Straight / highway / normal lanes: local 20 Hz comma steering is 100% untouched.
+      * Active navigated turns (`parse_nav_turn_intent(pred.nav_text)` and `v_ego <= 13.5 m/s`):
+        blends lateral path & curvature smoothly to Alpamayo's ES 350-clamped trajectory
+        (strictly enforcing <= 220 deg LKA / <= 88 deg LTA wheel angle, <= 76 deg/s rate, <= 1.55 m/s^2).
+  - In `MODE_FULL_PLAN`:
+      * Full trajectory fusion with ES 350 steering angle/rate/lat-accel clamping always active.
   """
   if mode == MODE_OFF or pred is None:
     return nts_output, {"active": False, "reason": "off" if mode == MODE_OFF else "no_prediction"}
@@ -229,10 +246,41 @@ def fuse_model_output(
   if "plan" not in nts_output:
     return nts_output, {"active": False, "reason": "no_nts_plan"}
 
+  lim = limits or ES350Limits()
   shifted = time_shift_to_openpilot_plan(pred, now_s, v_ego)
   alp_plan = shifted["plan"]
   nts_plan = nts_output["plan"][0]
   metrics = compute_divergence(nts_plan, alp_plan)
+
+  nav_intent_on, nav_dir = parse_nav_turn_intent(pred.nav_text)
+  nav_turn_active = bool(nav_intent_on and v_ego <= lim.nav_turn_max_speed_mps)
+
+  # Clamp Alpamayo's FRD path to 2019 Lexus ES 350 EPS angle/rate/lat-accel limits on 10 Hz grid
+  t_10hz = np.arange(0.0, min(shifted["valid_horizon_s"], 6.4) + 1e-6, ALPAMAYO_DT, dtype=np.float64)
+  if len(t_10hz) < 4:
+    t_10hz = np.arange(0.0, 1.0, ALPAMAYO_DT, dtype=np.float64)
+  x_10 = np.interp(t_10hz, T_IDXS, alp_plan[:, 0])
+  y_10 = np.interp(t_10hz, T_IDXS, alp_plan[:, 1])
+  yaw_10 = np.interp(t_10hz, T_IDXS, alp_plan[:, 11])
+  es350_clamp = clamp_trajectory_to_es350_limits(
+    x_10, y_10, yaw_10, v_ego, lim,
+    lta_angle_mode=lta_angle_mode,
+    prev_steer_deg=prev_steer_deg,
+  )
+
+  # Resample ES 350-clamped lateral geometry back onto openpilot's 33-point T_IDXS
+  t_q = np.clip(T_IDXS, 0.0, float(t_10hz[-1]))
+  alp_plan_safe = alp_plan.copy()
+  alp_plan_safe[:, 0] = np.interp(t_q, t_10hz, es350_clamp.x_safe).astype(np.float32)
+  alp_plan_safe[:, 1] = np.interp(t_q, t_10hz, es350_clamp.y_safe).astype(np.float32)
+  alp_plan_safe[:, 11] = np.interp(t_q, t_10hz, es350_clamp.yaw_safe).astype(np.float32)
+  wz_safe_10 = np.gradient(es350_clamp.yaw_safe, ALPAMAYO_DT)
+  alp_plan_safe[:, 14] = np.interp(t_q, t_10hz, wz_safe_10).astype(np.float32)
+  alp_plan_safe[0, 0:3] = 0.0
+  alp_plan_safe[0, 11] = 0.0
+
+  lat_handoff_w = float(np.clip(nav_lat_alpha, 0.0, 1.0)) if (nav_turn_active and nav_turn_lateral_enabled) else 0.0
+
   telemetry: dict[str, Any] = {
     "active": mode in (MODE_LONG_ASSIST, MODE_FULL_PLAN),
     "shadow": mode == MODE_SHADOW,
@@ -242,11 +290,19 @@ def fuse_model_output(
     "preset": pred.preset,
     "should_stop": shifted["should_stop"],
     "cot_text": pred.cot_text,
+    "nav_text": pred.nav_text,
+    "nav_turn_active": nav_turn_active,
+    "nav_turn_dir": nav_dir if nav_turn_active else "none",
+    "nav_lat_handoff_w": round(lat_handoff_w, 2),
+    "es350_steer_angle_deg": round(es350_clamp.clamped_peak_steer_deg, 1),
+    "es350_raw_steer_angle_deg": round(es350_clamp.raw_peak_steer_deg, 1),
+    "es350_steer_rate_deg_s": round(es350_clamp.clamped_peak_rate_deg_s, 1),
+    "es350_assist_steer_needed": es350_clamp.assist_steer_needed,
     **metrics,
   }
 
   if mode == MODE_SHADOW:
-    # 100% pure NTS driving; Alpamayo only logs & displays telemetry/CoT
+    # 100% pure NTS/Cheddar driving; Alpamayo only logs & displays telemetry/CoT
     return nts_output, telemetry
 
   # Smooth cosine blend weight w(t): 1.0 up to min(BLEND_START_S, horizon-1.2), 0.0 at horizon
@@ -259,34 +315,45 @@ def fuse_model_output(
   new_plan = nts_plan.copy()
 
   if mode == MODE_LONG_ASSIST:
-    # Keep NTS lateral steering 100% untouched; apply conservative longitudinal speed/decel ceiling
+    # Conservative longitudinal speed/decel ceiling
     blended_vx = w[:, 0] * np.minimum(nts_plan[:, 3], alp_plan[:, 3]) + (1.0 - w[:, 0]) * nts_plan[:, 3]
     blended_ax = w[:, 0] * np.minimum(nts_plan[:, 6], alp_plan[:, 6]) + (1.0 - w[:, 0]) * nts_plan[:, 6]
     new_plan[:, 3] = np.maximum(0.0, blended_vx)
     new_plan[:, 6] = np.clip(blended_ax, -MAX_ABS_ACCEL, MAX_ABS_ACCEL)
-    # Re-integrate forward x monotonically from capped velocity so x/v stay consistent
     dt_steps = np.diff(T_IDXS)
     x_int = np.zeros_like(new_plan[:, 0])
     x_int[1:] = np.cumsum(0.5 * (new_plan[:-1, 3] + new_plan[1:, 3]) * dt_steps)
     new_plan[:, 0] = np.minimum(nts_plan[:, 0], x_int)
+
+    # Lateral: 100% untouched on straight/normal driving; ES 350-clamped handoff ONLY during active nav turns!
+    if lat_handoff_w > 0.01:
+      wl = (w[:, 0] * lat_handoff_w).astype(np.float32)
+      new_plan[:, 1] = wl * alp_plan_safe[:, 1] + (1.0 - wl) * nts_plan[:, 1]
+      new_plan[:, 11] = wl * alp_plan_safe[:, 11] + (1.0 - wl) * nts_plan[:, 11]
+      new_plan[:, 14] = wl * alp_plan_safe[:, 14] + (1.0 - wl) * nts_plan[:, 14]
+
     if "action" in fused:
       act = fused["action"].copy()
       act[0, 1] = min(float(act[0, 1]), float(new_plan[1, 6]))
+      if lat_handoff_w > 0.01:
+        # In tinygrad_modeld: desired_curvature = action[0, 0] / max(2.5, v_ego)^2
+        v_sq = max(2.5, float(v_ego)) ** 2
+        es350_lat_accel_cmd = float(es350_clamp.desired_curv_now) * v_sq
+        act[0, 0] = (1.0 - lat_handoff_w) * float(act[0, 0]) + lat_handoff_w * es350_lat_accel_cmd
       fused["action"] = act
+    if lat_handoff_w > 0.01 and "desired_curvature" in fused:
+      dc = fused["desired_curvature"].copy()
+      dc[0, 0] = (1.0 - lat_handoff_w) * float(dc[0, 0]) + lat_handoff_w * float(es350_clamp.desired_curv_now)
+      fused["desired_curvature"] = dc
   elif mode == MODE_FULL_PLAN:
-    # Full trajectory fusion (time-aligned Alpamayo for t < h_end, smoothly fading to NTS beyond)
-    new_plan = w * alp_plan + (1.0 - w) * nts_plan
+    # Full trajectory fusion using ES 350-clamped lateral geometry (never exceeds EPS angle/rate limits)
+    new_plan = w * alp_plan_safe + (1.0 - w) * nts_plan
     if not np.isfinite(new_plan).all():
       return nts_output, {**telemetry, "active": False, "reason": "fused_non_finite"}
-    # Let tinygrad_modeld's get_action_from_model derive steering curvature & accel from fused plan
     fused.pop("action", None)
     if "desired_curvature" in fused:
-      # Also keep desired_curvature consistent with fused plan at t ~ 0.3s
-      v_ref = max(float(v_ego), 2.5)
-      psi_03 = float(np.interp(0.3, T_IDXS, new_plan[:, 11]))
-      curv_est = float(np.clip(2.0 * psi_03 / (v_ref * 0.3) - float(new_plan[0, 14]) / v_ref, -MAX_ABS_CURV, MAX_ABS_CURV))
       dc = fused["desired_curvature"].copy()
-      dc[0, 0] = curv_est
+      dc[0, 0] = float(es350_clamp.desired_curv_now)
       fused["desired_curvature"] = dc
 
   fused["plan"] = new_plan[np.newaxis, :, :]

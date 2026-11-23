@@ -124,6 +124,7 @@ class FrogPilotPlanner:
       lane_width_left=self.lane_width_left,
       lane_width_right=self.lane_width_right,
       eps_torque=sm["carState"].steeringTorqueEps,
+      steering_angle_deg=sm["carState"].steeringAngleDeg,
       lead_present=self.lead_relevant,
       lead_d_rel=float(self.lead_one.dRel) if self.lead_relevant else 999.0,
       slc_limit_mps=slc_limit_mps,

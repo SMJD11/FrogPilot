@@ -31,15 +31,16 @@ KEY_IS_OFFROAD = "IsOffroad"                     # BOOL ("0"/"1")
 # Alpamayo 2 Edge VLA sidecar keys
 KEY_ALPAMAYO_MODE = "AlpamayoMode"               # INT: 0=off, 1=shadow, 2=long_assist, 3=full_plan
 KEY_ALPAMAYO_HOST = "AlpamayoHost"               # STR: "host:port" (e.g. "10.0.0.2:8765")
-KEY_ALPAMAYO_PRESET = "AlpamayoPreset"           # STR: "L4" (default), "L1", "L2", "A2"
+KEY_ALPAMAYO_PRESET = "AlpamayoPreset"           # STR: "A2" (default ~1.87Hz near-lossless), "L4", "L2", "L1"
 KEY_ALPAMAYO_LONG_MODE = "AlpamayoLongMode"      # INT: 0=chill_alpamayo, 1=cem_alpamayo, 2=exp_alpamayo
 KEY_ALPAMAYO_CONFIRM_GO = "AlpamayoConfirmGo"    # BOOL ("0"=auto-go on green/clear VLA, "1"=always confirm non-lead stops)
+KEY_ALPAMAYO_NAV_TURN_LAT = "AlpamayoNavTurnLat" # BOOL ("1"=default ES 350-clamped nav-turn lateral handoff, "0"=off)
 
 ALPAMAYO_MODES = ("off", "shadow", "long_assist", "full_plan")
-ALPAMAYO_PRESETS = ("L4", "L2", "L1", "A2")
+ALPAMAYO_PRESETS = ("A2", "L4", "L2", "L1")
 ALPAMAYO_LONG_MODES = ("chill_alpamayo", "cem_alpamayo", "exp_alpamayo")
 DEFAULT_ALPAMAYO_HOST = "192.168.43.1:8765"
-DEFAULT_ALPAMAYO_PRESET = "L4"
+DEFAULT_ALPAMAYO_PRESET = "A2"
 
 JSON_KEYS = frozenset({
   KEY_JETLINK_PROGRESS,
@@ -55,6 +56,7 @@ BOOL_KEYS = frozenset({
   KEY_JETLINK_CHARGE_PHONE,
   KEY_IS_OFFROAD,
   KEY_ALPAMAYO_CONFIRM_GO,
+  KEY_ALPAMAYO_NAV_TURN_LAT,
 })
 
 
@@ -204,6 +206,12 @@ def get_alpamayo_long_mode(directory: Path | None = None) -> int:
 
 def get_alpamayo_confirm_go(directory: Path | None = None) -> bool:
   return bool(get_value(KEY_ALPAMAYO_CONFIRM_GO, directory))
+
+
+def get_alpamayo_nav_turn_lat(directory: Path | None = None) -> bool:
+  """Default True: allow ES 350-clamped Alpamayo lateral handoff ONLY during active nav turns."""
+  val = get_value(KEY_ALPAMAYO_NAV_TURN_LAT, directory)
+  return True if val is None else bool(val)
 
 
 def write_alpamayo_runtime(payload: dict[str, Any]) -> None:

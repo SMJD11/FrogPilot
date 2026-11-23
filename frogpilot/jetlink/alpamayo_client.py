@@ -208,7 +208,11 @@ class AlpamayoCoPilot:
     self._mode: int = store.get_alpamayo_mode()
     self._host: str = store.get_alpamayo_host()
     self._preset: str = store.get_alpamayo_preset()
+    self._nav_turn_lat: bool = store.get_alpamayo_nav_turn_lat()
     self._last_settings_poll = 0.0
+    self._last_steer_deg = 0.0
+    self._nav_lat_alpha = 0.0
+    self._last_apply_s: float | None = None
 
     self._pending_job: dict[str, Any] | None = None
     self._busy = False
@@ -243,10 +247,12 @@ class AlpamayoCoPilot:
     new_mode = store.get_alpamayo_mode()
     new_host = store.get_alpamayo_host()
     new_preset = store.get_alpamayo_preset()
-    if new_mode != self._mode or new_host != self._host or new_preset != self._preset:
+    new_nav_turn_lat = store.get_alpamayo_nav_turn_lat()
+    if new_mode != self._mode or new_host != self._host or new_preset != self._preset or new_nav_turn_lat != self._nav_turn_lat:
       self._mode = new_mode
       self._host = new_host
       self._preset = new_preset
+      self._nav_turn_lat = new_nav_turn_lat
       if self._mode != MODE_OFF:
         self._ensure_thread()
 
@@ -267,6 +273,7 @@ class AlpamayoCoPilot:
     """Non-blocking frame submission from `tinygrad_modeld` (0 ms stall when busy or off)."""
     self._poll_settings(now_s)
     self._ego.update(now_s, v_ego, yaw_rate_flu)
+    self._last_steer_deg = float(steering_angle_deg)
     if self._mode == MODE_OFF:
       return False
     if self._busy or (now_s - self._last_submit_s) < MIN_SUBMIT_INTERVAL_S:
@@ -315,6 +322,7 @@ class AlpamayoCoPilot:
       "received_mono_s": pred.received_mono_s,
       "latency_ms": round(pred.latency_ms, 1),
       "preset": pred.preset,
+      "nav_text": pred.nav_text,
       "cot_text": pred.cot_text,
       "should_stop": pred.should_stop,
       "min_accel": pred.min_accel,
@@ -335,12 +343,28 @@ class AlpamayoCoPilot:
     """Fuse latest Alpamayo prediction into `model_output` when enabled and safe."""
     self._poll_settings(now_s)
     if self._mode == MODE_OFF:
+      self._nav_lat_alpha = 0.0
       return model_output
     # Never fight an active 20 Hz JetLink big model on steering; keep Longitudinal/Chill supervision active!
     effective_mode = MODE_LONG_ASSIST if (jetlink_big_active and self._mode > MODE_LONG_ASSIST) else self._mode
     with self._lock:
       pred = self._latest_pred
-    fused, telemetry = fuse_model_output(model_output, pred, effective_mode, now_s, v_ego)
+
+    dt = 0.05 if self._last_apply_s is None else float(np.clip(now_s - self._last_apply_s, 0.01, 0.25))
+    self._last_apply_s = now_s
+    from openpilot.frogpilot.jetlink.alpamayo_supervisor import parse_nav_turn_intent
+    nav_on = bool(pred is not None and self._nav_turn_lat and not jetlink_big_active and parse_nav_turn_intent(pred.nav_text)[0] and v_ego <= 13.5)
+    if nav_on:
+      self._nav_lat_alpha = min(1.0, self._nav_lat_alpha + dt / 0.35)
+    else:
+      self._nav_lat_alpha = max(0.0, self._nav_lat_alpha - dt / 0.50)
+
+    fused, telemetry = fuse_model_output(
+      model_output, pred, effective_mode, now_s, v_ego,
+      nav_turn_lateral_enabled=(self._nav_turn_lat and not jetlink_big_active),
+      nav_lat_alpha=self._nav_lat_alpha,
+      prev_steer_deg=self._last_steer_deg,
+    )
     if pred is not None and pred.frame_id != self._last_published_frame_id:
       self._last_published_frame_id = pred.frame_id
       self._last_lat_div_3s_m = float(telemetry.get("lat_div_3s_signed_m", 0.0) or 0.0)
@@ -443,6 +467,7 @@ class AlpamayoCoPilot:
           cot_text=str(resp_meta.get("cot_text", "")),
           should_stop=bool(resp_meta.get("should_stop", False)),
           min_accel=float(resp_meta.get("min_accel", 0.0)),
+          nav_text=str(job.get("nav_text", "") or ""),
         )
         with self._lock:
           self._latest_pred = pred

@@ -47,6 +47,7 @@ def _alpamayo_status_dict() -> dict:
     "long_mode_name": store.ALPAMAYO_LONG_MODES[long_mode],
     "long_modes": list(store.ALPAMAYO_LONG_MODES),
     "confirm_go": store.get_alpamayo_confirm_go(),
+    "nav_turn_lat": store.get_alpamayo_nav_turn_lat(),
     "host": store.get_alpamayo_host(),
     "preset": store.get_alpamayo_preset(),
     "presets": list(store.ALPAMAYO_PRESETS),
@@ -102,6 +103,9 @@ async def update_jetlink(request):
 
   if "alpamayo_confirm_go" in body:
     store.put_value(store.KEY_ALPAMAYO_CONFIRM_GO, bool(body["alpamayo_confirm_go"]), block=True)
+
+  if "alpamayo_nav_turn_lat" in body:
+    store.put_value(store.KEY_ALPAMAYO_NAV_TURN_LAT, bool(body["alpamayo_nav_turn_lat"]), block=True)
 
   return web.json_response({
     "jetlink": _jetlink_status_dict(),

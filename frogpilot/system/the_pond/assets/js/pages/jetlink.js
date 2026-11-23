@@ -17,10 +17,10 @@ const ALPAMAYO_MODES = [
 ];
 
 const ALPAMAYO_PRESETS = [
-  ["L4", "L4 — 717 ms (1.39 Hz, lossless 0.520m, Mild FastV + ANE + Hybrid T-DFlash)"],
-  ["L2", "L2 — 1001 ms (1.00 Hz, zero-pruning lossless 0.499m, Hybrid + ANE)"],
-  ["L1", "L1 — 1136 ms (0.88 Hz, strict BF16 lossless 0.519m, 10-step Expert)"],
-  ["A2", "A2 — 534 ms (1.87 Hz, Turbo FastV 35%, 0.552m)"]
+  ["A2", "A2 (Recommended) — 534 ms (1.87 Hz, near-lossless 0.552m, Async ANE + FastV 35%)"],
+  ["L4", "L4 — 717 ms (1.39 Hz, lossless 0.520m, Mild FastV 55% + Async ANE)"],
+  ["L2", "L2 — 1001 ms (1.00 Hz, zero-pruning lossless 0.499m, Hybrid + Async ANE)"],
+  ["L1", "L1 — 1136 ms (0.88 Hz, strict BF16 lossless 0.519m, 10-step Expert)"]
 ];
 
 const ALPAMAYO_LONG_MODES = [
@@ -104,6 +104,11 @@ P.page("jetlink", {
             <span class="track"></span>
             <span>Require Gas/RES tap after every non-lead stop (off = Auto-Go when green light clears; blocked lanes & disconnects still hold)</span>
           </label>
+          <label class="switch">
+            <input type="checkbox" data-al-nav-turn-lat ${al.nav_turn_lat !== false ? "checked" : ""}>
+            <span class="track"></span>
+            <span>Nav-Turn Lateral Handoff (ES 350 safe: blends steering to Alpamayo ONLY during active nav turns <= 30 mph, clamped to <= 220° wheel angle & <= 76°/s EPS rate)</span>
+          </label>
           <label>Speed / Accuracy Preset
             <select data-al-preset style="margin-top:4px;width:100%;">
               ${ALPAMAYO_PRESETS.map(([v, label]) => `<option value="${v}" ${al.preset === v ? "selected" : ""}>${P.esc(label)}</option>`).join("")}
@@ -133,6 +138,9 @@ P.page("jetlink", {
         });
         root.querySelector("[data-al-confirm-go]")?.addEventListener("change", e => {
           savePatch({ alpamayo_confirm_go: Boolean(e.target.checked) }, "Saved Confirm-to-Go preference");
+        });
+        root.querySelector("[data-al-nav-turn-lat]")?.addEventListener("change", e => {
+          savePatch({ alpamayo_nav_turn_lat: Boolean(e.target.checked) }, "Saved Nav-Turn Lateral Handoff preference");
         });
         root.querySelector("[data-al-preset]")?.addEventListener("change", e => {
           savePatch({ alpamayo_preset: e.target.value }, "Saved Alpamayo preset");

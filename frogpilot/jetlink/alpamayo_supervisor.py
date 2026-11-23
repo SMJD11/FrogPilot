@@ -59,9 +59,11 @@ AUTH_FULL_PLAN = 3
 @dataclass(frozen=True)
 class ES350Limits:
   """Immutable physical & safety envelope for 2019 Lexus ES 350 (`LEXUS_ES_TSS2`)."""
-  wheelbase_m: float = 2.87
-  steer_ratio: float = 16.0
+  wheelbase_m: float = 2.8702                   # Exact LEXUS_ES.specs.wheelbase
+  steer_ratio: float = 16.0                     # Exact LEXUS_ES.specs.steerRatio
   steer_max_torque: float = 1500.0
+  max_steer_angle_deg: float = 220.0            # Safe LKA torque-mode wheel-angle ceiling (~11.7m R_min)
+  max_lta_angle_deg: float = 88.0               # Safe margin below Toyota MAX_LTA_ANGLE = 94.95 deg
   max_lat_accel_mps2: float = 1.55              # Safe margin under ES 350 ~2.00 m/s^2 EPS ceiling
   constrained_lat_accel_mps2: float = 1.20      # Tighter lateral budget when VLA is braking/constrained
   max_steer_rate_deg_s: float = 76.0            # 24% safety margin below Toyota 100 deg/s EPS cutout
@@ -73,10 +75,190 @@ class ES350Limits:
   v6_low_speed_max_accel_mps2: float = 1.15     # Smooths gas V6 ES 350 surge-brake lag < 18 mph
   lat_departure_thresh_m: float = 1.35          # Signed 3s FRD lateral offset vs comma -> advisory LC
   lat_departure_persist_s: float = 0.30
+  nav_turn_max_speed_mps: float = 13.5          # ~30 mph max speed for nav-turn lateral handoff
+  nav_turn_ramp_in_s: float = 0.35              # Smooth lateral blend-in over 0.35s
+  nav_turn_ramp_out_s: float = 0.50             # Smooth lateral hand-back to 20Hz comma over 0.50s
   cutout_hold_s: float = 1.8                    # Hold accel <= 0 on lead cut-out until fresh VLA frame
   release_confirm_s: float = 0.50               # VLA must show positive accel for 0.5s to exit hold
   ceiling_ramp_up_mps2: float = 1.10            # Smooth asymmetric recovery rate (~2.5 mph/s)
   stale_ramp_up_mps2: float = 0.70              # Graceful ramp back to user cruise on disconnect
+
+
+@dataclass(frozen=True)
+class ES350TurnClampResult:
+  """ES 350-clamped navigable turn trajectory guaranteed within EPS angle, rate, and lat-accel limits."""
+  x_safe: np.ndarray
+  y_safe: np.ndarray
+  yaw_safe: np.ndarray
+  curv_safe: np.ndarray
+  steer_deg_safe: np.ndarray
+  desired_curv_now: float
+  raw_peak_steer_deg: float
+  clamped_peak_steer_deg: float
+  clamped_peak_rate_deg_s: float
+  clamped_peak_lat_accel_mps2: float
+  angle_limit_deg: float
+  within_es350_limits: bool
+  assist_steer_needed: bool
+
+
+def parse_nav_turn_intent(nav_text: str | None) -> tuple[bool, str]:
+  """Parse structured openpilot `navInstruction` text (NOT CoT!) for an active turn/fork maneuver.
+
+  Returns `(is_turn_active, direction)` where direction is `"left" | "right" | "none"`.
+  Only returns True when the maneuver is close enough to engage turn handling (<= 45 m or at intersection).
+  """
+  if not nav_text:
+    return False, "none"
+  txt = str(nav_text).strip().lower()
+  if not txt or "continue straight" in txt or "follow lane" in txt:
+    return False, "none"
+
+  direction = "none"
+  if "left" in txt:
+    direction = "left"
+  elif "right" in txt:
+    direction = "right"
+  if direction == "none":
+    return False, "none"
+
+  is_maneuver_word = any(w in txt for w in ("turn", "exit", "ramp", "fork", "merge", "keep"))
+  if not is_maneuver_word:
+    return False, "none"
+
+  # Check optional distance (e.g., "Turn right in 50m") — only engage lateral handoff within 45 m
+  import re
+  m = re.search(r"in\s+(\d+(?:\.\d+)?)\s*m\b", txt)
+  if m is not None:
+    dist_m = float(m.group(1))
+    if dist_m > 45.0:
+      return False, "none"
+  return True, direction
+
+
+def clamp_trajectory_to_es350_limits(
+  x_pts: np.ndarray,
+  y_pts: np.ndarray,
+  yaw_pts: np.ndarray,
+  v_ego: float,
+  limits: ES350Limits | None = None,
+  *,
+  max_lat_accel: float | None = None,
+  lta_angle_mode: bool = False,
+  prev_steer_deg: float = 0.0,
+  dt: float = ALPAMAYO_DT,
+) -> ES350TurnClampResult:
+  """Project an FRD trajectory strictly inside 2019 Lexus ES 350 EPS physical limits:
+    1. Steering wheel angle: |theta_sw| <= 220 deg (LKA torque) or <= 88 deg (LTA angle < 94.95 deg)
+    2. Lateral acceleration: v^2 * |kappa| <= max_lat_accel (<= 1.55 m/s^2)
+    3. Sustained steering-wheel rate: |d(theta_sw)/dt| <= 76 deg/s (< Toyota 100 deg/s EPS cutout)
+  """
+  lim = limits or ES350Limits()
+  x_arr = np.asarray(x_pts, dtype=np.float64)
+  y_arr = np.asarray(y_pts, dtype=np.float64)
+  yaw_arr = np.unwrap(np.asarray(yaw_pts, dtype=np.float64))
+  n = len(x_arr)
+  angle_cap = lim.max_lta_angle_deg if lta_angle_mode else lim.max_steer_angle_deg
+  ay_lim = max_lat_accel if max_lat_accel is not None else lim.max_lat_accel_mps2
+
+  if n < 3:
+    z = np.zeros(n, dtype=np.float64)
+    return ES350TurnClampResult(
+      x_safe=x_arr.copy(), y_safe=y_arr.copy(), yaw_safe=yaw_arr.copy(),
+      curv_safe=z, steer_deg_safe=z, desired_curv_now=0.0,
+      raw_peak_steer_deg=0.0, clamped_peak_steer_deg=0.0,
+      clamped_peak_rate_deg_s=0.0, clamped_peak_lat_accel_mps2=0.0,
+      angle_limit_deg=angle_cap, within_es350_limits=True, assist_steer_needed=False,
+    )
+
+  dx = np.diff(x_arr)
+  dy = np.diff(y_arr)
+  ds = np.hypot(dx, dy)
+  dyaw = np.diff(yaw_arr)
+  valid = ds >= 0.12
+
+  kappa_raw = np.zeros(n - 1, dtype=np.float64)
+  kappa_raw[valid] = np.clip(dyaw[valid] / ds[valid], -0.25, 0.25)
+
+  # 5-step smoothing rejects flow-matching single-step yaw jitter while preserving true turn geometry
+  if len(kappa_raw) >= 5:
+    kernel = np.array([0.15, 0.20, 0.30, 0.20, 0.15], dtype=np.float64)
+    kappa_sm = np.convolve(np.pad(kappa_raw, (2, 2), mode="edge"), kernel, mode="valid")
+  else:
+    kappa_sm = kappa_raw.copy()
+
+  # Raw wheel angle requested by Alpamayo (exact bicycle model for ES 350 wheelbase & steerRatio)
+  raw_steer_deg = np.degrees(np.arctan(kappa_sm * lim.wheelbase_m)) * lim.steer_ratio
+  # Look over the actionable 4.0s turn window (40 steps @ 10 Hz)
+  win_k = min(len(raw_steer_deg), 40)
+  raw_peak_steer_deg = float(np.max(np.abs(raw_steer_deg[:win_k]))) if win_k > 0 else 0.0
+
+  # Step speed profile along trajectory (anchored to v_ego at k=0)
+  v_seg = np.maximum(ds / max(dt, 1e-3), 0.0)
+  v_seg[0] = max(v_seg[0], max(v_ego, 0.0))
+
+  # Apply Angle Cap + Lateral Accel Cap + Sequential Steer-Rate Cap (<= 76 deg/s)
+  max_step_deg = lim.max_steer_rate_deg_s * dt
+  steer_clamped = np.zeros(n - 1, dtype=np.float64)
+  curv_clamped = np.zeros(n - 1, dtype=np.float64)
+  cur_sw = float(np.clip(prev_steer_deg, -angle_cap, angle_cap))
+
+  for k in range(n - 1):
+    # Limit 1: ES 350 max steering wheel angle (220 deg LKA / 88 deg LTA)
+    k_angle_cap = math.tan(math.radians(angle_cap / lim.steer_ratio)) / lim.wheelbase_m
+    # Limit 2: ES 350 lateral accel cap at local speed
+    v_eff = max(float(v_seg[k]), 1.0)
+    k_ay_cap = ay_lim / (v_eff * v_eff)
+    k_lim = min(k_angle_cap, k_ay_cap)
+
+    k_des = float(np.clip(kappa_sm[k], -k_lim, k_lim))
+    sw_des = math.degrees(math.atan(k_des * lim.wheelbase_m)) * lim.steer_ratio
+
+    # Limit 3: Sustained steering-wheel rate <= 76 deg/s (< Toyota 100 deg/s EPS cutout)
+    sw_next = float(np.clip(sw_des, cur_sw - max_step_deg, cur_sw + max_step_deg))
+    sw_next = float(np.clip(sw_next, -angle_cap, angle_cap))
+    cur_sw = sw_next
+    steer_clamped[k] = cur_sw
+    curv_clamped[k] = math.tan(math.radians(cur_sw / lim.steer_ratio)) / lim.wheelbase_m
+
+  # Re-integrate the ES 350-safe (x_safe, y_safe, yaw_safe) curve preserving arc lengths ds
+  x_safe = np.zeros(n, dtype=np.float64)
+  y_safe = np.zeros(n, dtype=np.float64)
+  yaw_safe = np.zeros(n, dtype=np.float64)
+  x_safe[0] = x_arr[0]
+  y_safe[0] = y_arr[0]
+  yaw_safe[0] = yaw_arr[0]
+  for k in range(n - 1):
+    dyaw_k = curv_clamped[k] * ds[k]
+    yaw_mid = yaw_safe[k] + 0.5 * dyaw_k
+    x_safe[k + 1] = x_safe[k] + ds[k] * math.cos(yaw_mid)
+    y_safe[k + 1] = y_safe[k] + ds[k] * math.sin(yaw_mid)
+    yaw_safe[k + 1] = yaw_safe[k] + dyaw_k
+
+  clamped_peak_steer = float(np.max(np.abs(steer_clamped[:win_k]))) if win_k > 0 else 0.0
+  rates = np.abs(np.diff(np.concatenate([[float(np.clip(prev_steer_deg, -angle_cap, angle_cap))], steer_clamped[:win_k]]))) / max(dt, 1e-3)
+  clamped_peak_rate = float(np.max(rates)) if len(rates) > 0 else 0.0
+  lat_accels = (v_seg[:win_k] ** 2) * np.abs(curv_clamped[:win_k])
+  clamped_peak_ay = float(np.max(lat_accels)) if len(lat_accels) > 0 else 0.0
+
+  # Immediate curvature command (average of 0.1..0.3s window for smooth actuation)
+  k_now = float(np.mean(curv_clamped[:min(3, len(curv_clamped))])) if len(curv_clamped) > 0 else 0.0
+
+  return ES350TurnClampResult(
+    x_safe=x_safe,
+    y_safe=y_safe,
+    yaw_safe=yaw_safe,
+    curv_safe=np.concatenate([curv_clamped, curv_clamped[-1:]]),
+    steer_deg_safe=np.concatenate([steer_clamped, steer_clamped[-1:]]),
+    desired_curv_now=k_now,
+    raw_peak_steer_deg=raw_peak_steer_deg,
+    clamped_peak_steer_deg=clamped_peak_steer,
+    clamped_peak_rate_deg_s=clamped_peak_rate,
+    clamped_peak_lat_accel_mps2=clamped_peak_ay,
+    angle_limit_deg=angle_cap,
+    within_es350_limits=bool(raw_peak_steer_deg <= angle_cap + 12.0),
+    assist_steer_needed=bool(raw_peak_steer_deg > angle_cap + 15.0),
+  )
 
 
 @dataclass(frozen=True)
@@ -117,6 +299,14 @@ class SupervisorDecision:
   cutout_guard_active: bool = False
   torque_shed_active: bool = False
   cem_vote_experimental: bool | None = None
+  nav_turn_active: bool = False
+  nav_turn_dir: str = "none"                    # "none" | "left" | "right"
+  nav_lat_blend_alpha: float = 0.0              # [0.0..1.0] smooth lateral handoff weight during nav turns
+  nav_desired_curvature: float | None = None    # ES 350-clamped curvature (1/m) during nav turns
+  es350_steer_angle_deg: float = 0.0            # Clamped peak wheel angle (<= 220 deg LKA / <= 88 deg LTA)
+  es350_raw_steer_angle_deg: float = 0.0        # Unclamped VLA requested wheel angle
+  es350_steer_rate_deg_s: float = 0.0           # Clamped peak wheel rate (<= 76 deg/s)
+  es350_assist_steer_needed: bool = False       # True when raw turn angle exceeds ES 350 EPS authority
   kinematics: VlaKinematics = field(default_factory=VlaKinematics)
   age_ms: float = 0.0
   cot_text: str = ""                            # Pass-through HUD text ONLY (never drives control)
@@ -142,6 +332,13 @@ class SupervisorDecision:
       "lane_change_recommendation": self.lane_change_recommendation,
       "cutout_guard_active": self.cutout_guard_active,
       "torque_shed_active": self.torque_shed_active,
+      "nav_turn_active": self.nav_turn_active,
+      "nav_turn_dir": self.nav_turn_dir,
+      "nav_lat_blend_alpha": round(self.nav_lat_blend_alpha, 2),
+      "es350_steer_angle_deg": round(self.es350_steer_angle_deg, 1),
+      "es350_raw_steer_angle_deg": round(self.es350_raw_steer_angle_deg, 1),
+      "es350_steer_rate_deg_s": round(self.es350_steer_rate_deg_s, 1),
+      "es350_assist_steer_needed": self.es350_assist_steer_needed,
       "age_ms": round(self.age_ms, 1),
       "cot_text": self.cot_text,
     }
@@ -365,6 +562,11 @@ class AlpamayoChillSupervisor:
     self._auth_mode = AUTH_OFF
     self._long_mode = LONG_MODE_CHILL
     self._always_confirm_go = False
+    self._nav_turn_lat_enabled = True
+
+    # Nav-turn lateral handoff smoothing & ES 350 wheel-angle continuity
+    self._nav_lat_alpha = 0.0
+    self._prev_es350_steer_deg = 0.0
 
     # Continuous VLA speed-hold state (zero scenario regexes!)
     self._smoothed_ceiling_mps: float | None = None
@@ -414,6 +616,8 @@ class AlpamayoChillSupervisor:
     self._stop_release_timer = 0.0
     self._driver_stop_override = False
     self._stop_confirm_timer = 0.0
+    self._nav_lat_alpha = 0.0
+    self._prev_es350_steer_deg = 0.0
 
   def _poll_settings(
     self,
@@ -422,6 +626,7 @@ class AlpamayoChillSupervisor:
     override_auth_mode: int | None = None,
     override_long_mode: int | None = None,
     override_confirm_go: bool | None = None,
+    override_nav_turn_lat: bool | None = None,
   ) -> None:
     if override_auth_mode is not None:
       self._auth_mode = int(override_auth_mode)
@@ -429,7 +634,14 @@ class AlpamayoChillSupervisor:
       self._long_mode = int(override_long_mode)
     if override_confirm_go is not None:
       self._always_confirm_go = bool(override_confirm_go)
-    if override_auth_mode is not None and override_long_mode is not None and override_confirm_go is not None:
+    if override_nav_turn_lat is not None:
+      self._nav_turn_lat_enabled = bool(override_nav_turn_lat)
+    if (
+      override_auth_mode is not None
+      and override_long_mode is not None
+      and override_confirm_go is not None
+      and override_nav_turn_lat is not None
+    ):
       return
     if now_s - self._last_poll_s >= 1.0:
       self._last_poll_s = now_s
@@ -439,6 +651,8 @@ class AlpamayoChillSupervisor:
         self._long_mode = store.get_alpamayo_long_mode()
       if override_confirm_go is None:
         self._always_confirm_go = store.get_alpamayo_confirm_go()
+      if override_nav_turn_lat is None:
+        self._nav_turn_lat_enabled = store.get_alpamayo_nav_turn_lat()
 
   def _update_torque_shedding(self, lat_active: bool, steering_pressed: bool, eps_torque: float) -> float:
     if lat_active and not steering_pressed and abs(eps_torque) >= self.limits.torque_shed_eps_thresh:
@@ -493,6 +707,9 @@ class AlpamayoChillSupervisor:
     lead_present: bool = False,
     lead_d_rel: float = 999.0,
     slc_limit_mps: float | None = None,         # FrogPilot SLC target + offset when user enables SLC
+    nav_text: str | None = None,                # Structured openpilot navInstruction text (NOT CoT!)
+    steering_angle_deg: float | None = None,    # Live ES 350 steering wheel angle (for rate continuity)
+    lta_angle_mode: bool = False,               # True only if Toyota LTA angle control (88 deg cap) is active
     model_v2_x: np.ndarray | None = None,
     model_v2_y: np.ndarray | None = None,
     model_v2_yaw: np.ndarray | None = None,
@@ -501,6 +718,7 @@ class AlpamayoChillSupervisor:
     override_auth_mode: int | None = None,
     override_long_mode: int | None = None,
     override_confirm_go: bool | None = None,
+    override_nav_turn_lat: bool | None = None,
     write_status: bool = True,
   ) -> SupervisorDecision:
     """Evaluate 20 Hz rule-free VLA-physics decisions within user speed cap & ES 350 limits."""
@@ -509,6 +727,7 @@ class AlpamayoChillSupervisor:
       override_auth_mode=override_auth_mode,
       override_long_mode=override_long_mode,
       override_confirm_go=override_confirm_go,
+      override_nav_turn_lat=override_nav_turn_lat,
     )
 
     # Hard upper speed cap is STRICTLY owned by the user (cruise set speed, or SLC w/wo offset if enabled)
@@ -624,16 +843,40 @@ class AlpamayoChillSupervisor:
     x_rel, y_rel, v_rel, a_rel, yaw_rel, age_s = shifted
     frame_id = int(pkt.get("frame_id", -1))
     cot_text = str(pkt.get("cot_text", "") or "")  # HUD-only pass-through!
+    eff_nav_text = nav_text if nav_text is not None else str(pkt.get("nav_text", "") or "")
     pkt_should_stop = bool(pkt.get("should_stop", False))
     nts_lat_div = float(pkt.get("nts_lat_div_3s_m", 0.0) or 0.0)
+
+    # Structured openpilot navInstruction check (distinguishes intentional nav turns from blocked-lane shifts!)
+    nav_intent_on, nav_turn_dir = parse_nav_turn_intent(eff_nav_text)
+    nav_turn_active = bool(nav_intent_on and v_ego <= self.limits.nav_turn_max_speed_mps)
 
     kin = analyze_vla_kinematics(
       x_rel, y_rel, v_rel, a_rel,
       v_ego=v_ego,
       pkt_should_stop=pkt_should_stop,
-      nts_lat_div_3s_m=nts_lat_div,
+      # During an intentional navigated turn, lateral divergence from the straight lane-keeper
+      # is expected turn geometry, NOT a blocked-lane emergency!
+      nts_lat_div_3s_m=0.0 if nav_turn_active else nts_lat_div,
       limits=self.limits,
     )
+
+    # Smooth lateral handoff blend alpha [0..1] + ES 350 angle/rate/lat-accel clamp during nav turns
+    if nav_turn_active and self._nav_turn_lat_enabled and lat_active and not steering_pressed:
+      self._nav_lat_alpha = min(1.0, self._nav_lat_alpha + self.dt / max(self.limits.nav_turn_ramp_in_s, 0.05))
+    else:
+      self._nav_lat_alpha = max(0.0, self._nav_lat_alpha - self.dt / max(self.limits.nav_turn_ramp_out_s, 0.05))
+
+    prev_sw = float(steering_angle_deg) if steering_angle_deg is not None else self._prev_es350_steer_deg
+    ay_clamp_lim = self.limits.max_lat_accel_mps2 - (self.limits.max_lat_accel_mps2 - self.limits.constrained_lat_accel_mps2) * kin.restraint_level
+    es350_clamp = clamp_trajectory_to_es350_limits(
+      x_rel, y_rel, yaw_rel, v_ego, self.limits,
+      max_lat_accel=ay_clamp_lim,
+      lta_angle_mode=lta_angle_mode,
+      prev_steer_deg=prev_sw,
+    )
+    self._prev_es350_steer_deg = float(es350_clamp.steer_deg_safe[0]) if len(es350_clamp.steer_deg_safe) > 0 else 0.0
+    nav_desired_curv = es350_clamp.desired_curv_now if (self._nav_lat_alpha > 0.01 and apply_control) else None
 
     # Geometric lane-departure persistence (rejects 1-frame flicker; clears once driver signals & moves)
     if kin.lat_departure_dir != "none":
@@ -838,6 +1081,11 @@ class AlpamayoChillSupervisor:
       eff_label = "STOPPED — TAP GAS/RES TO GO" if self._stop_hold_requires_confirm else "STOPPED — WAITING FOR GREEN"
     elif cutout_active:
       eff_label = "CUT-OUT GUARD — HOLDING SPEED"
+    elif nav_turn_active and not self._forcing_stop_active:
+      if es350_clamp.assist_steer_needed:
+        eff_label = f"NAV TURN {nav_turn_dir.upper()} — ASSIST STEER"
+      else:
+        eff_label = f"NAV TURN {nav_turn_dir.upper()} (ES350)"
     elif eff_label == "CLEAR" and self._vla_speed_hold:
       eff_label = "VLA SPEED HOLD"
     elif eff_label == "CLEAR" and turn_envelope_v < user_v_cap - 0.5:
@@ -851,7 +1099,7 @@ class AlpamayoChillSupervisor:
       max_accel_2s=kin.max_accel_2s,
       v_horizon_target_mps=kin.v_horizon_target_mps,
       stop_dist_m=kin.stop_dist_m,
-      lat_div_3s_signed_m=kin.lat_div_3s_signed_m,
+      lat_div_3s_signed_m=nts_lat_div,
       lat_departure_dir=self._lat_dep_dir if lat_departure_active else "none",
       restraint_level=eff_restraint,
       label=eff_label,
@@ -877,6 +1125,14 @@ class AlpamayoChillSupervisor:
       cutout_guard_active=cutout_active,
       torque_shed_active=torque_shed_active,
       cem_vote_experimental=cem_vote,
+      nav_turn_active=nav_turn_active,
+      nav_turn_dir=nav_turn_dir if nav_turn_active else "none",
+      nav_lat_blend_alpha=self._nav_lat_alpha if apply_control else 0.0,
+      nav_desired_curvature=nav_desired_curv,
+      es350_steer_angle_deg=es350_clamp.clamped_peak_steer_deg,
+      es350_raw_steer_angle_deg=es350_clamp.raw_peak_steer_deg,
+      es350_steer_rate_deg_s=es350_clamp.clamped_peak_rate_deg_s,
+      es350_assist_steer_needed=es350_clamp.assist_steer_needed,
       kinematics=eff_kin,
       age_ms=age_s * 1000.0,
       cot_text=cot_text,
