@@ -64,8 +64,9 @@ class ES350Limits:
   steer_max_torque: float = 1500.0
   max_steer_angle_deg: float = 220.0            # Safe LKA torque-mode wheel-angle ceiling (~11.7m R_min)
   max_lta_angle_deg: float = 88.0               # Safe margin below Toyota MAX_LTA_ANGLE = 94.95 deg
-  max_lat_accel_mps2: float = 1.55              # Safe margin under ES 350 ~2.00 m/s^2 EPS ceiling
-  constrained_lat_accel_mps2: float = 1.20      # Tighter lateral budget when VLA is braking/constrained
+  max_lat_accel_mps2: float = 1.55              # Steering actuator ceiling under ES 350 ~2.00 m/s^2 EPS limit
+  turn_entry_lat_accel_mps2: float = 1.05       # Nominal turn-entry speed target (reserves +0.50 m/s^2 steer margin!)
+  constrained_lat_accel_mps2: float = 0.90      # Tighter speed target when VLA is braking/constrained
   max_steer_rate_deg_s: float = 76.0            # 24% safety margin below Toyota 100 deg/s EPS cutout
   torque_shed_eps_thresh: float = 1320.0        # 88% of STEER_MAX (shed speed before 0.40s timer)
   torque_shed_delay_s: float = 0.15
@@ -428,17 +429,17 @@ def compute_es350_turn_envelope(
   *,
   max_lat_accel: float | None = None,
   comfort_decel: float | None = None,
-  lag_time_s: float = 0.6,
+  lag_time_s: float = 0.85,
 ) -> float:
   """Compute highest safe entry speed (m/s) honoring ALL ES 350 EPS physical constraints:
-    1. Lateral acceleration limit: v^2 * |kappa| <= max_lat_accel
+    1. Nominal lateral accel limit: v^2 * |kappa| <= turn_entry_lat_accel (1.05 m/s^2, reserving +0.50 m/s^2 steer margin)
     2. Sustained steering-wheel rate limit: |d(steer_deg)/dt| <= 76 deg/s (< Toyota 100 deg/s cutout)
     3. Constant-deceleration look-ahead braking curve so the ES 350 slows BEFORE turn-in.
   """
   if len(x_pts) < 4:
     return float("inf")
 
-  ay_lim = max_lat_accel if max_lat_accel is not None else limits.max_lat_accel_mps2
+  ay_lim = max_lat_accel if max_lat_accel is not None else limits.turn_entry_lat_accel_mps2
   a_dec = comfort_decel if comfort_decel is not None else limits.min_comfort_decel_mps2
 
   dx = np.diff(x_pts)
@@ -758,7 +759,7 @@ class AlpamayoChillSupervisor:
       self._smoothed_ceiling_mps = user_v_cap
 
     # Local 20 Hz ES 350 turn envelope ALWAYS protects EPS hardware even if Alpamayo is off/stale
-    local_ay = self.limits.constrained_lat_accel_mps2 if self._vla_speed_hold else self.limits.max_lat_accel_mps2
+    local_ay = self.limits.constrained_lat_accel_mps2 if self._vla_speed_hold else self.limits.turn_entry_lat_accel_mps2
     local_turn_v = float("inf")
     if model_v2_x is not None and model_v2_y is not None and model_v2_yaw is not None:
       local_turn_v = compute_es350_turn_envelope(
@@ -909,8 +910,8 @@ class AlpamayoChillSupervisor:
     if kin.vla_stopping or lat_departure_active:
       a_comfort = max(a_comfort, 2.5)
 
-    # Continuous ES 350 lateral budget (tightens smoothly with VLA restraint level)
-    ay_budget = self.limits.max_lat_accel_mps2 - (self.limits.max_lat_accel_mps2 - self.limits.constrained_lat_accel_mps2) * kin.restraint_level
+    # Continuous ES 350 speed-planning lateral budget (reserves +0.50 m/s^2 steering headroom under 1.55 m/s^2 clamp)
+    ay_budget = self.limits.turn_entry_lat_accel_mps2 - (self.limits.turn_entry_lat_accel_mps2 - self.limits.constrained_lat_accel_mps2) * kin.restraint_level
     alp_turn_v = compute_es350_turn_envelope(
       x_rel, y_rel, yaw_rel, v_ego, self.limits,
       max_lat_accel=ay_budget,
