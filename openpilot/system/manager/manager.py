@@ -24,7 +24,6 @@ from openpilot.common.hardware.hw import Paths
 
 def manager_init() -> None:
   save_bootlog()
-  jetlink_adapter.initialize()
 
   build_metadata = get_build_metadata()
 
@@ -119,8 +118,9 @@ def manager_thread() -> None:
   sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates'], poll='deviceState')
   pm = messaging.PubMaster(['managerState'])
 
+  jetlink_adapter.initialize()
   params.put_bool("IsOffroad", True, block=True)
-  ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore)
+  ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=[*ignore, jetlink_adapter.OWNER])
 
   started_prev = False
   ignition_prev = False
@@ -146,7 +146,12 @@ def manager_thread() -> None:
     started_prev = started
     ignition_prev = ignition
 
-    ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore)
+    # jetlinkd disables USB input current. Start it only with confirmed vehicle
+    # power. A transient Panda outage must not interrupt an active connection.
+    owner = managed_processes[jetlink_adapter.OWNER]
+    running_link = owner.proc is not None and owner.proc.is_alive()
+    blocked = ignore if running_link or jetlink_adapter.harness_powered(sm) else [*ignore, jetlink_adapter.OWNER]
+    ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=blocked)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)

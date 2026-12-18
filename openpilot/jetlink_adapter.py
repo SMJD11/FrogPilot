@@ -128,6 +128,14 @@ class _NoJetlink:
   def runtime(self): return None
   def swap_events(self, tick_s): return None
 
+def harness_powered(sm):
+  from openpilot.cereal import log
+  if not sm.alive['pandaStates'] or not sm.valid['pandaStates'] or not len(sm['pandaStates']):
+    return False
+  panda = sm['pandaStates'][0]
+  # Panda reports vehicle voltage in mV. USB alone can supply 5 V.
+  return panda.harnessStatus != log.PandaState.HarnessStatus.notConnected and panda.voltage >= 9000
+
 def initialize():
   try:
     op = adapter()
