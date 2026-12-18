@@ -12,6 +12,7 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.wrap_text import wrap_text
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.html_render import HtmlRenderer
+from openpilot import jetlink_adapter
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 
@@ -215,7 +216,7 @@ class OffroadAlert(AbstractAlert):
 
     for alert_data in self.sorted_alerts:
       text = ""
-      alert_json = self.params.get(alert_data.key)
+      alert_json = (jetlink_adapter.offroad_status() if alert_data.key == "Jetlink" else self.params.get(alert_data.key))
 
       if alert_json:
         text = alert_json.get("text", "").replace("%1", alert_json.get("extra", ""))
@@ -261,7 +262,7 @@ class OffroadAlert(AbstractAlert):
 
   def _build_alerts(self):
     self.sorted_alerts = []
-    for key, config in sorted(OFFROAD_ALERTS.items(), key=lambda x: x[1].get("severity", 0), reverse=True):
+    for key, config in sorted((OFFROAD_ALERTS | {"Jetlink": {"severity": 0}}).items(), key=lambda x: x[1].get("severity", 0), reverse=True):
       if key == "Offroad_Pairing":
         continue
       severity = config.get("severity", 0)

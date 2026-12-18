@@ -18,7 +18,8 @@ from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot import jetlink_adapter
+from openpilot.selfdrive.selfdrived.events import Events, ET, NormalPermanentAlert, AudibleAlert
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -66,6 +67,7 @@ class SelfdriveD:
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
     self.excessive_actuation = self.params.get("Offroad_ExcessiveActuation") is not None
+    self.jetlink_swaps = jetlink_adapter.hooks().swap_events(DT_CTRL) if jetlink_adapter.link_on() else None
     self.big_model_loading = False
     self.big_model_active = False
     self.big_model_failed = False
@@ -159,6 +161,21 @@ class SelfdriveD:
     if self.sm['controlsState'].lateralControlState.which() == 'debugState':
       self.events.add(EventName.joystickDebug)
       self.startup_event = None
+
+    if self.jetlink_swaps is not None:
+      fresh = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
+      flags = self.jetlink_swaps.update(fresh, fresh and self.sm['modelV2'].big, self.enabled)
+      if flags.no_entry:
+        self.events.add(EventName.bigModelLoading)
+      if flags.link_lost:
+        self.events.add(EventName.bigModelFailed)
+      elif flags.offer or flags.chime:
+        text = "Jetlink ready when disengaged" if flags.offer else "Jetlink big model active"
+        alert = NormalPermanentAlert(text, duration=2.)
+        alert.alert_type = "jetlinkReady" if flags.offer else "jetlinkActive"
+        if flags.chime:
+          alert.audible_alert = AudibleAlert.prompt
+        self.AM.add_many(self.sm.frame, [alert])
 
     loading = self.chestnut_loading
     if self.big_model_loading and not loading:
@@ -359,7 +376,7 @@ class SelfdriveD:
     if self.big_model_active and big_failed:
       self.events.add(EventName.bigModelFailed)
 
-    not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning}
+    not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning and p.name != jetlink_adapter.OWNER}
     if self.sm.recv_frame['managerState'] and len(not_running):
       if not_running != self.not_running_prev:
         cloudlog.event("process_not_running", not_running=not_running, error=True)

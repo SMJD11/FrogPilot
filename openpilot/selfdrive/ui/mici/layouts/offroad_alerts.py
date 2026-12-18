@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
+from openpilot import jetlink_adapter
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.widgets.button import GreyBigButton, BigPillButton
@@ -341,7 +342,7 @@ class MiciOffroadAlerts(NavScroller):
     self._scroller.add_widget(update_alert_item)
 
     # Add regular alerts sorted by severity
-    for key, config in sorted(OFFROAD_ALERTS.items(), key=lambda x: x[1].get("severity", 0), reverse=True):
+    for key, config in sorted((OFFROAD_ALERTS | {"Jetlink": {"severity": 0}}).items(), key=lambda x: x[1].get("severity", 0), reverse=True):
       severity = config.get("severity", 0)
       alert_data = AlertData(key=key, text="", severity=severity, icon=config.get("icon"))
       self.sorted_alerts.append(alert_data)
@@ -362,7 +363,7 @@ class MiciOffroadAlerts(NavScroller):
     drop_realtime()
     while True:
       self._pending_params = ({"UpdaterNewDescription": self.params.get("UpdaterNewDescription")} |
-                              {alert_data.key: self.params.get(alert_data.key) for alert_data in self.sorted_alerts})
+                              {alert_data.key: (jetlink_adapter.offroad_status() if alert_data.key == "Jetlink" else self.params.get(alert_data.key)) for alert_data in self.sorted_alerts})
       time.sleep(REFRESH_INTERVAL)
 
   def _sort_items(self):

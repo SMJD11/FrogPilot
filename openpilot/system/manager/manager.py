@@ -18,11 +18,13 @@ from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
+from openpilot import jetlink_adapter
 from openpilot.common.hardware.hw import Paths
 
 
 def manager_init() -> None:
   save_bootlog()
+  jetlink_adapter.clear_progress()
 
   build_metadata = get_build_metadata()
 
