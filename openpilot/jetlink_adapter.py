@@ -80,7 +80,9 @@ def owner_config():
   return _adapter_class().owner_config()
 
 def main():
-  _adapter_class().main()
+  from openpilot.jetlink_owner import CableOwner
+  from jetlink.openpilot.owner import run_owner
+  run_owner(owner_config(), owner_class=CableOwner)
 
 def link_on() -> bool:
   """The Jetlink setting, read as a file, so it works with no jetlink at all."""
@@ -126,13 +128,17 @@ class _NoJetlink:
   def runtime(self): return None
   def swap_events(self, tick_s): return None
 
-def clear_progress():
+def initialize():
   try:
     op = adapter()
+    # First boot of the prebuilt release. Keep an explicit off across reboots.
+    if os.path.isfile('/AGNOS') and op.get(op.keys.link) is None:
+      op.put(op.keys.big_model, SPRINGBOK)
+      op.put(op.keys.link, 1)
     op.remove(op.keys.progress)
     op.remove(op.keys.fetch)
   except Exception:
-    _cloudlog().exception("Could not clear Jetlink progress")
+    _cloudlog().exception("Could not initialize Jetlink")
 
 def current_status():
   status = hooks().status()
@@ -148,14 +154,15 @@ def offroad_status():
   if status is None:
     message = hooks().reason() or 'Unavailable'
   else:
-    message = status.reason or (status.progress or {}).get('msg') or status.active_model or status.phase
+    detail = status.model if status.ready else status.phase
+    message = status.reason or (status.progress or {}).get('msg') or f'{status.transport} · {detail}'
   return {'text': f'Jetlink: {message}', 'severity': 0}
 
 def configure():
   import argparse
   from jetlink.openpilot.interface import MODES
   parser = argparse.ArgumentParser(description="Configure Jetlink while parked or show its current status")
-  parser.add_argument("mode", choices=MODES, nargs="?")
+  parser.add_argument("mode", choices=(*MODES, "auto"), nargs="?")
   parser.add_argument("--host-model", action="store_true", help="Let the Jetlink host select other big models")
   args = parser.parse_args()
   mode = args.mode
@@ -174,7 +181,8 @@ def configure():
         op.remove(op.keys.big_model)
       else:
         op.put(op.keys.big_model, SPRINGBOK)
-    op.put(op.keys.link, MODES.index(mode))
+    op.put('jetlink/manual', mode != 'auto')
+    op.put(op.keys.link, 1 if mode == 'auto' else MODES.index(mode))
   status = current_status()
   print(json.dumps(status._asdict() if status else {'reason': hooks().reason()}, indent=2, default=str))
 

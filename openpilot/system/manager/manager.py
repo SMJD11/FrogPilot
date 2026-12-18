@@ -24,7 +24,7 @@ from openpilot.common.hardware.hw import Paths
 
 def manager_init() -> None:
   save_bootlog()
-  jetlink_adapter.clear_progress()
+  jetlink_adapter.initialize()
 
   build_metadata = get_build_metadata()
 
