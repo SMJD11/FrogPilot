@@ -156,8 +156,16 @@ def current_status():
   return status
 
 def offroad_status():
-  if not link_on():
+  from openpilot.selfdrive.ui.ui_state import ui_state
+  if not harness_powered(ui_state.sm) or not link_on():
     return None
+  try:
+    return _offroad_status()
+  except Exception:
+    # Optional status reporting must never take down the offroad UI.
+    return {'text': 'Jetlink status unavailable', 'severity': 0}
+
+def _offroad_status():
   status = current_status()
   if status is None:
     message = hooks().reason() or 'Unavailable'

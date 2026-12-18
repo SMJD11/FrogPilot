@@ -217,7 +217,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   off_ts: float | None = None
   started_ts: float | None = None
   started_seen = False
-  hooks = jetlink_adapter.hooks()
+  hooks = None
   shutdown_since = None
   startup_blocked_ts: float | None = None
   thermal_status = ThermalStatus.ok
@@ -447,7 +447,11 @@ def hardware_thread(end_event, hw_queue) -> None:
     if should_shutdown and shutdown_since is None:
       shutdown_since = time.monotonic()
     capped = shutdown_since is not None and time.monotonic() - shutdown_since > 30.
-    if hooks.shutdown_step(should_shutdown, f"offroad since {off_ts}") or capped:
+    if hooks is None and jetlink_adapter.harness_powered(sm):
+      hooks = jetlink_adapter.hooks()
+    if hooks is not None:
+      should_shutdown = hooks.shutdown_step(should_shutdown, f"offroad since {off_ts}")
+    if should_shutdown or capped:
       cloudlog.warning(f"shutting device down, offroad since {off_ts}")
       params.put_bool("DoShutdown", True, block=True)
 

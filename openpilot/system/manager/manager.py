@@ -118,7 +118,7 @@ def manager_thread() -> None:
   sm = messaging.SubMaster(['deviceState', 'carParams', 'pandaStates'], poll='deviceState')
   pm = messaging.PubMaster(['managerState'])
 
-  jetlink_adapter.initialize()
+  link_initialized = False
   params.put_bool("IsOffroad", True, block=True)
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=[*ignore, jetlink_adapter.OWNER])
 
@@ -150,7 +150,11 @@ def manager_thread() -> None:
     # power. A transient Panda outage must not interrupt an active connection.
     owner = managed_processes[jetlink_adapter.OWNER]
     running_link = owner.proc is not None and owner.proc.is_alive()
-    blocked = ignore if running_link or jetlink_adapter.harness_powered(sm) else [*ignore, jetlink_adapter.OWNER]
+    powered = running_link or jetlink_adapter.harness_powered(sm)
+    if powered and not link_initialized:
+      jetlink_adapter.initialize()
+      link_initialized = True
+    blocked = ignore if powered else [*ignore, jetlink_adapter.OWNER]
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=blocked)
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
@@ -193,9 +197,6 @@ def main() -> None:
 
   try:
     manager_thread()
-  except Exception:
-    traceback.print_exc()
-    cloudlog.exception("crash")
   finally:
     manager_cleanup()
 
