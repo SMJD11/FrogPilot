@@ -8,7 +8,7 @@ from urllib.parse import quote_plus
 
 from openpilot.frogpilot.common import frogpilot_download_utilities, frogpilot_paths, frogpilot_utilities, frogpilot_variables
 
-MODEL_LIST_VERSION = "v18"
+MODEL_LIST_VERSION = "v20"
 VERSION = "v17"
 
 class ModelManager:
@@ -38,10 +38,10 @@ class ModelManager:
 
   def download_model(self, model, repo_url, model_sizes):
     thneed = self.is_thneed_model(model)
-    v7 = self.is_v7_model(model)
+    is_nts = model == "not-too-shabby"
     files = frogpilot_utilities.model_files(model, self.model_version(model))
 
-    if thneed or v7:
+    if thneed or is_nts:
       folder = "Models"
       file_sizes = [0]
       total_bytes = 0
@@ -60,7 +60,7 @@ class ModelManager:
     offset_bytes = 0
     for (filename, description), file_size in zip(files, file_sizes, strict=True):
       destination = frogpilot_paths.MODELS_PATH / filename
-      if v7:
+      if is_nts:
         github_user_repo = frogpilot_download_utilities.GITHUB_URL.replace("FrogAi", "SMJD11")
         gitlab_user_repo = frogpilot_download_utilities.GITLAB_URL.replace("FrogAi", "SMJD11")
         urls = (f"{github_user_repo}/main/models/{filename}", f"{gitlab_user_repo}/models/{filename}")
@@ -88,7 +88,7 @@ class ModelManager:
       print(f"{description.capitalize()} for {model} downloaded and verified successfully!")
       self.update_model_size(destination)
 
-      if v7:
+      if is_nts:
         nts_marker = frogpilot_paths.MODELS_PATH / f"{model}.thneed"
         if not nts_marker.is_file():
           nts_marker.touch()
@@ -109,7 +109,7 @@ class ModelManager:
       if self.is_downloaded(model):
         continue
 
-      if not model_sizes and not self.is_thneed_model(model) and not self.is_v7_model(model):
+      if not model_sizes and not self.is_thneed_model(model) and model != "not-too-shabby":
         model_sizes = self.fetch_all_model_sizes(repo_url) or self.fetch_all_model_sizes(frogpilot_download_utilities.GITLAB_URL)
 
       print(f"Model {model} is not downloaded. Preparing to download...")
@@ -186,9 +186,6 @@ class ModelManager:
   def is_thneed_model(self, model):
     return self.model_version(model) in frogpilot_variables.THNEED_MODEL_VERSIONS
 
-  def is_v7_model(self, model):
-    return model == "not-too-shabby"
-
   def link_default_models(self):
     default_models = [
       (frogpilot_paths.CLASSIC_MODEL_PATH / "supercombo.thneed", frogpilot_paths.MODELS_PATH / "wd-40.thneed"),
@@ -250,7 +247,7 @@ class ModelManager:
       return
 
     for model in self.available_models:
-      if model == frogpilot_variables.DEFAULT_MODEL:
+      if model in (frogpilot_variables.DEFAULT_MODEL, "not-too-shabby"):
         continue
 
       filenames = [filename for filename, _ in frogpilot_utilities.model_files(model, self.model_version(model))]
@@ -292,18 +289,20 @@ class ModelManager:
       frogpilot_variables.params.put("Model", frogpilot_variables.params_default.get("Model", encoding="utf-8"))
 
   def update_model_params(self, model_info):
+    # Keep our single-file model independent of the upstream catalog.
+    model_info = [model for model in model_info if model["id"] != "not-too-shabby"]
+    model_info.append({"id": "not-too-shabby", "name": "Not Too Shabby", "version": "v7"})
+
     self.available_models = [model["id"] for model in model_info]
-    self.available_model_names = [model["name"] for model in model_info]
+    # The October UI hides entries marked (Default) and prepends its bundled Dark Souls.
+    self.available_model_names = [
+      frogpilot_variables.DEFAULT_MODEL_NAME if model["id"] == frogpilot_variables.DEFAULT_MODEL else model["name"].replace(" (Default)", "")
+      for model in model_info
+    ]
     self.model_versions = [model["version"] for model in model_info]
 
     desired_curvature_head_models = [model["id"] for model in model_info if model.get("desired_curvature_head")]
     lat_smooth_seconds = [str(float(model.get("lat_smooth_seconds", frogpilot_variables.LAT_SMOOTH_SECONDS))) for model in model_info]
-
-    if "not-too-shabby" not in self.available_models:
-      self.available_models.append("not-too-shabby")
-      self.available_model_names.append("Not Too Shabby")
-      self.model_versions.append("v7")
-      lat_smooth_seconds.append(str(float(frogpilot_variables.LAT_SMOOTH_SECONDS)))
 
     model_params = {
       "AvailableModels": ",".join(self.available_models),
