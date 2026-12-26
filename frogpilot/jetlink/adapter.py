@@ -7,7 +7,6 @@ resident USB gadget owner (verified by `jetlink.openpilot.testing.check_adapter`
 from __future__ import annotations
 
 import functools
-import os
 from pathlib import Path
 
 API = 4
@@ -26,16 +25,8 @@ def supported_device(device_type: str | None = None) -> bool:
 
 
 def link_on() -> bool:
-  """Read JetlinkLink directly as a file so it works with no jetlink or Params loaded."""
-  prefix = os.environ.get("OPENPILOT_PREFIX", "")
-  root = os.environ.get("PARAMS_ROOT") or (
-    "/data/params" if os.path.isfile("/AGNOS") else os.path.expanduser(f"~/.comma{prefix}/params")
-  )
-  try:
-    with open(os.path.join(root, prefix or "d", "JetlinkLink")) as f:
-      return f.read().strip() in ("1", "2")
-  except OSError:
-    return False
+  from openpilot.frogpilot.jetlink import store
+  return store.get_jetlink_mode() in (1, 2)
 
 
 def _cloudlog():
@@ -74,6 +65,7 @@ def _adapter_class():
       offroad=store.KEY_IS_OFFROAD,
       progress=store.KEY_JETLINK_PROGRESS,
       spec=store.KEY_JETLINK_SPEC,
+      fetch=store.KEY_JETLINK_FETCH,
       big_model=store.KEY_JETLINK_MODEL,
       charge_phone=store.KEY_JETLINK_CHARGE_PHONE,
     )
@@ -189,8 +181,7 @@ def _adapter_class():
     def model_warp(self, small, cam_w: int, cam_h: int, model_w: int, model_h: int):
       from openpilot.frogpilot.jetlink.warp import FrogPilotFrameWarp
 
-      inner = getattr(small, "_inner", small)
-      cl_ctx = getattr(inner, "_cl_context", None)
+      cl_ctx = getattr(small, "_cl_context", None)
       return FrogPilotFrameWarp(cam_w, cam_h, model_w, model_h, cl_context=cl_ctx)
 
     def small_reset(self, small):
@@ -248,7 +239,16 @@ def owner_config():
 
 
 def main():
-  _adapter_class().main()
+  import sys
+  from jetlink.openpilot.owner import main as run_owner
+  from openpilot.frogpilot.jetlink import store
+
+  def usb_worker():
+    if store.alpamayo_usb():
+      return [sys.executable, "-m", "openpilot.frogpilot.jetlink.alpamayo_usb"]
+    return None
+
+  run_owner(owner_config(), usb_worker=usb_worker)
 
 
 @functools.cache

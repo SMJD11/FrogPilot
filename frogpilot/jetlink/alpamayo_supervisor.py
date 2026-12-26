@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import re
 import time
 from typing import Any
 
@@ -111,30 +112,14 @@ def parse_nav_turn_intent(nav_text: str | None) -> tuple[bool, str]:
   """
   if not nav_text:
     return False, "none"
-  txt = str(nav_text).strip().lower()
-  if not txt or "continue straight" in txt or "follow lane" in txt:
+  # Street names can contain directions. Only interpret the maneuver itself.
+  txt = str(nav_text).strip().lower().partition(" onto ")[0]
+  match = re.fullmatch(
+    r"(?:turn (left|right)|make a (?:sharp|slight) (left|right) turn|(?:keep|exit|merge|fork|ramp) (left|right))"
+    r"(?: in (\d+(?:\.\d+)?)\s*(?:m|meters?|metres?))?", txt)
+  if not match or float(match[4] or 0) > 45.0:
     return False, "none"
-
-  direction = "none"
-  if "left" in txt:
-    direction = "left"
-  elif "right" in txt:
-    direction = "right"
-  if direction == "none":
-    return False, "none"
-
-  is_maneuver_word = any(w in txt for w in ("turn", "exit", "ramp", "fork", "merge", "keep"))
-  if not is_maneuver_word:
-    return False, "none"
-
-  # Check optional distance (e.g., "Turn right in 50m") — only engage lateral handoff within 45 m
-  import re
-  m = re.search(r"in\s+(\d+(?:\.\d+)?)\s*m\b", txt)
-  if m is not None:
-    dist_m = float(m.group(1))
-    if dist_m > 45.0:
-      return False, "none"
-  return True, direction
+  return True, match[1] or match[2] or match[3]
 
 
 def clamp_trajectory_to_es350_limits(

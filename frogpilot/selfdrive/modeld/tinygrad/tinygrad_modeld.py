@@ -39,8 +39,8 @@ from openpilot.frogpilot.selfdrive.modeld.tinygrad.runners.tinygrad_helpers impo
 from openpilot.frogpilot.selfdrive.modeld.tinygrad.runners.v7_runner import ModelStateV7
 
 from openpilot.frogpilot.common import frogpilot_paths, frogpilot_utilities, frogpilot_variables
-from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
-from openpilot.frogpilot.jetlink.alpamayo_client import AlpamayoCoPilot
+from openpilot.frogpilot.jetlink import adapter as jetlink_adapter, store as jetlink_store
+from openpilot.frogpilot.jetlink.alpamayo_client import AlpamayoCoPilot, current_navigation
 from openpilot.frogpilot.jetlink.warp import register_vision_buf
 
 
@@ -416,7 +416,7 @@ def main(demo=False):
 
   # JetLink attach BEFORE going realtime so GPU/join worker threads never inherit SCHED_FIFO 54 on core 7
   HOOKS = jetlink_adapter.hooks()
-  if HOOKS.prepare(False):
+  if not jetlink_store.alpamayo_usb() and HOOKS.prepare(False):
     model = HOOKS.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   jetlink_attached = model is not small_model
 
@@ -572,7 +572,7 @@ def main(demo=False):
         yaw_rate_flu=-pose_yaw_rate_frd,
         steering_angle_deg=float(sm["carState"].steeringAngleDeg),
         desire=int(desire),
-        nav_msg=sm["navInstruction"] if sm.seen["navInstruction"] else None,
+        nav_msg=current_navigation(sm, now_mono),
       )
       jetlink_big_active = bool(getattr(model, "chestnut", False))
       model_output = alpamayo.apply(model_output, now_mono, v_ego, jetlink_big_active=jetlink_big_active)

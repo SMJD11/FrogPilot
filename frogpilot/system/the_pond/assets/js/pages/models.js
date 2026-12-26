@@ -104,6 +104,7 @@ function modelRow(m, data) {
   const meta = [
     m.id === data.selected && !inUse ? "Selected" : "",
     m.isDefault ? "Default" : "",
+    m.id === "crumbly-cheddar-model" ? "Scarab in openpilot" : "",
     m.available ? "" : "Not downloaded",
     m.available && data.randomizer ? `${P.plural(m.drives, "drive")}${m.score != null ? ` · rated ${Math.round(m.score)}%` : ""}` : "",
     blacklisted && data.randomizer ? "Left out of random picks" : ""

@@ -1,12 +1,14 @@
 """The Pond API routes for JetLink & Alpamayo 2 Edge configuration and live status."""
 from __future__ import annotations
 
+import asyncio
 import socket
+import time
 
 from aiohttp import web
 
 from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
-from openpilot.frogpilot.jetlink import store
+from openpilot.frogpilot.jetlink import catalog, store
 from openpilot.frogpilot.jetlink.alpamayo_client import MSG_PING, MSG_PONG, pack_message, parse_host_port, recv_message
 from openpilot.frogpilot.system.the_pond import utilities
 
@@ -17,20 +19,25 @@ def _jetlink_status_dict() -> dict:
   hooks = jetlink_adapter.hooks()
   st = hooks.status()
   rt = hooks.runtime()
+  mode = 3 if store.alpamayo_usb() else store.get_jetlink_mode()
   return {
-    "mode": store.get_jetlink_mode(),
-    "mode_name": ("off", "usb", "ios")[store.get_jetlink_mode()],
+    "mode": mode,
+    "mode_name": ("off", "usb", "ios", "alpamayo_usb")[mode],
     "charge_phone": bool(store.get_value(store.KEY_JETLINK_CHARGE_PHONE)),
     "unavailable": store.get_value(store.KEY_JETLINK_UNAVAILABLE),
-    "phase": getattr(st, "phase", None) if st is not None else "off",
+    "phase": getattr(st, "phase", "off"),
     "shown": bool(getattr(st, "shown", False)) if st is not None else False,
     "port_state": getattr(st, "port_state", None) if st is not None else None,
     "progress": getattr(st, "progress", None) if st is not None else None,
+    "fetch": getattr(st, "fetch", None),
+    "downloaded": bool(getattr(st, "downloaded", False)),
+    "target": getattr(st, "model", None),
+    "ready": bool(getattr(st, "ready", False)),
     "runtime": {
       "active": bool(getattr(rt, "active", False)),
       "state": getattr(rt, "state", "none"),
-      "name": getattr(rt, "name", None),
-      "transport": getattr(rt, "transport", None),
+      "name": getattr(st, "active_model", None) if getattr(rt, "active", False) else None,
+      "transport": getattr(st, "transport", None),
       "drops": getattr(rt, "drops", 0),
       "lags": getattr(rt, "lags", 0),
     } if rt is not None else None,
@@ -40,6 +47,10 @@ def _jetlink_status_dict() -> dict:
 def _alpamayo_status_dict() -> dict:
   mode = store.get_alpamayo_mode()
   long_mode = store.get_alpamayo_long_mode()
+  runtime = store.read_alpamayo_runtime()
+  if (not mode or not runtime or (runtime.get("host") == "USB") != store.alpamayo_usb()
+      or not 0 <= time.time() - runtime.get("at", 0) < (125 if runtime.get("warming") else 3.0)):
+    runtime = None
   return {
     "mode": mode,
     "mode_name": store.ALPAMAYO_MODES[mode],
@@ -51,9 +62,26 @@ def _alpamayo_status_dict() -> dict:
     "host": store.get_alpamayo_host(),
     "preset": store.get_alpamayo_preset(),
     "presets": list(store.ALPAMAYO_PRESETS),
-    "runtime": store.read_alpamayo_runtime(),
+    "runtime": runtime,
     "supervisor": store.read_alpamayo_supervisor_status(),
   }
+
+
+@routes.get("/api/jetlink/models")
+async def get_big_models(request):
+  return web.json_response(await asyncio.to_thread(catalog.catalog, True))
+
+
+@routes.post("/api/jetlink/models")
+async def set_big_model(request):
+  body = await utilities.read_json(request)
+  try:
+    catalog.select_model(body.get("ref"))
+  except PermissionError as exc:
+    raise web.HTTPConflict(text=str(exc)) from exc
+  except ValueError as exc:
+    raise web.HTTPBadRequest(text=str(exc)) from exc
+  return web.json_response({"ok": True})
 
 
 @routes.get("/api/jetlink")
@@ -70,14 +98,26 @@ async def update_jetlink(request):
 
   if "jetlink_mode" in body:
     mode = body["jetlink_mode"]
-    if not isinstance(mode, int) or mode not in (0, 1, 2):
+    if type(mode) is not int or mode not in (0, 1, 2, 3):
       raise web.HTTPBadRequest(text="invalid_jetlink_mode")
-    store.put_value(store.KEY_JETLINK_LINK, mode, block=True)
+    if store.get_value(store.KEY_IS_OFFROAD) is not True:
+      raise web.HTTPConflict(text="Park before changing USB mode")
+    if mode == 3 and "alpamayo_mode" in body:
+      raise web.HTTPBadRequest(text="USB Alpamayo is shadow only")
+    if mode == 3 or store.alpamayo_usb():
+      # Never enable the TCP stream automatically after leaving USB.
+      store.put_value(store.KEY_ALPAMAYO_MODE, 0, block=True)
+      store.write_alpamayo_runtime({})
+      store.write_alpamayo_plan({})
+    store.put_value(store.KEY_ALPAMAYO_USB, mode == 3, block=True)
+    store.put_value(store.KEY_JETLINK_LINK, 1 if mode == 3 else mode, block=True)
 
   if "charge_phone" in body:
     store.put_value(store.KEY_JETLINK_CHARGE_PHONE, bool(body["charge_phone"]), block=True)
 
   if "alpamayo_mode" in body:
+    if store.alpamayo_usb():
+      raise web.HTTPConflict(text="USB Alpamayo is shadow only")
     mode = body["alpamayo_mode"]
     if not isinstance(mode, int) or not (0 <= mode < len(store.ALPAMAYO_MODES)):
       raise web.HTTPBadRequest(text="invalid_alpamayo_mode")
@@ -115,6 +155,8 @@ async def update_jetlink(request):
 
 @routes.post("/api/jetlink/alpamayo/ping")
 async def ping_alpamayo(request):
+  if store.alpamayo_usb():
+    raise web.HTTPConflict(text="USB is tested automatically by jetlinkd")
   host, port = parse_host_port(store.get_alpamayo_host())
   try:
     with socket.create_connection((host, port), timeout=2.0) as sock:

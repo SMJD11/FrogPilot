@@ -1,4 +1,4 @@
-"""Async TCP client & co-pilot runner for Alpamayo 2 Edge VLA on Mac / external GPU.
+"""Async USB/TCP client & co-pilot runner for Alpamayo 2 Edge VLA on Mac / external GPU.
 
 Wire protocol (`ALPM` v1):
   Header: `<4sHHII` = (magic=b'ALPM', version=1, msg_type, meta_len, payload_len)
@@ -6,9 +6,9 @@ Wire protocol (`ALPM` v1):
     - msg_type=2 (RESP): UTF-8 JSON metadata + binary `traj_xyz(64*3 f32)` + `traj_yaw(64 f32)`
     - msg_type=3 (PING) / 4 (PONG)
 
-Zero impact on `tinygrad_modeld`'s 20 Hz realtime loop:
-  - Frame capture, JPEG compression, network I/O, and status file updates all run
-    on a low-priority background thread (never blocking `model.run()`).
+Frame processing:
+  - modeld copies frames at submission. USB resizing, image encoding and USB/TCP I/O
+    run in a background worker.
   - Backpressure-aware: if Alpamayo is busy running inference (~717 ms on M3 Pro L4),
     intermediate 20 Hz frames are silently skipped so the Mac always sees the freshest frame.
 """
@@ -21,6 +21,7 @@ import struct
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -32,7 +33,9 @@ from openpilot.frogpilot.jetlink.alpamayo_fusion import (
   MODE_OFF,
   flu_to_frd,
   fuse_model_output,
+  validate_prediction,
 )
+from openpilot.frogpilot.jetlink.alpamayo_supervisor import parse_nav_turn_intent
 from openpilot.frogpilot.jetlink.warp import nv12_to_rgb_resized
 
 ALPM_MAGIC = b"ALPM"
@@ -85,6 +88,16 @@ def recv_message(sock: socket.socket) -> tuple[int, dict[str, Any], bytes]:
   return msg_type, json.loads(meta_raw.decode("utf-8")), payload
 
 
+def _snapshot(buf):
+  """VisionIPC reuses buffers after submit. Copy bytes before handing them to the worker."""
+  if isinstance(buf, np.ndarray):
+    return buf.copy()
+  w, h = int(getattr(buf, "width", 1928)), int(getattr(buf, "height", 1208))
+  stride = int(getattr(buf, "stride", w))
+  return SimpleNamespace(width=w, height=h, stride=stride, uv_offset=int(getattr(buf, "uv_offset", stride * h)),
+                         data=memoryview(buf.data).tobytes())
+
+
 def encode_rgb_frame(rgb: np.ndarray, quality: int = 85) -> tuple[str, bytes]:
   """Encode (H, W, 3) uint8 RGB as compact JPEG (or raw RGB fallback if cv2/PIL unavailable)."""
   try:
@@ -96,6 +109,13 @@ def encode_rgb_frame(rgb: np.ndarray, quality: int = 85) -> tuple[str, bytes]:
   except Exception:
     pass
   return "rgb", np.ascontiguousarray(rgb, dtype=np.uint8).tobytes()
+
+
+def current_navigation(sm, now_s: float):
+  key = "navInstruction"
+  if sm.seen[key] and sm.valid[key] and 0 <= now_s - sm.recv_time[key] < 2.0:
+    return sm[key]
+  return None
 
 
 def format_nav_instruction(nav_msg: Any) -> str:
@@ -112,23 +132,21 @@ def format_nav_instruction(nav_msg: Any) -> str:
 
   if not m_type and not m_text:
     return "Follow lane"
-  if dist > 250.0:
+  if not math.isfinite(dist) or dist < 0 or dist > 250.0:
     return "Follow lane"
 
-  if "right" in m_mod or "right" in m_type:
+  if m_type in ("arrive", "depart", "roundabout", "rotary", "roundabout turn", "exit roundabout"):
+    action = {"arrive": "Arrive at destination", "depart": "Continue straight"}.get(m_type, "Follow roundabout")
+  elif "right" in m_mod or "right" in m_type:
     action = "Turn right" if "sharp" not in m_mod and "slight" not in m_mod else f"Make a {m_mod} turn"
   elif "left" in m_mod or "left" in m_type:
     action = "Turn left" if "sharp" not in m_mod and "slight" not in m_mod else f"Make a {m_mod} turn"
   elif "uturn" in m_mod:
     action = "Make a U-turn"
-  elif "arrive" in m_type:
-    action = "Arrive at destination"
-  elif "roundabout" in m_type:
-    action = "Enter roundabout"
   else:
     action = "Continue straight"
 
-  dist_str = f" in {int(round(dist))} meters" if 1.0 <= dist <= 250.0 else ""
+  dist_str = f" in {math.ceil(dist)} meters" if 1.0 <= dist <= 250.0 else ""
   road_str = f" onto {m_text}" if m_text and len(m_text) <= 48 else ""
   return f"{action}{dist_str}{road_str}"
 
@@ -206,7 +224,10 @@ class AlpamayoCoPilot:
     self._stop = threading.Event()
 
     self._mode: int = store.get_alpamayo_mode()
-    self._host: str = store.get_alpamayo_host()
+    # The port can only be reassigned while parked, between modeld runs.
+    self._usb = store.alpamayo_usb()
+    self._usb_ready = False
+    self._host: str = "USB" if self._usb else store.get_alpamayo_host()
     self._preset: str = store.get_alpamayo_preset()
     self._nav_turn_lat: bool = store.get_alpamayo_nav_turn_lat()
     self._last_settings_poll = 0.0
@@ -217,6 +238,8 @@ class AlpamayoCoPilot:
     self._pending_job: dict[str, Any] | None = None
     self._busy = False
     self._last_submit_s = 0.0
+    self._generation = 0
+    self._route = None
     self._latest_pred: AlpamayoPrediction | None = None
     self._connected = False
     self._last_error: str | None = None
@@ -240,15 +263,25 @@ class AlpamayoCoPilot:
       self._thread = threading.Thread(target=self._worker_loop, name="alpamayo_copilot", daemon=True)
       self._thread.start()
 
+  def _invalidate(self):
+    # A reply already in flight belongs to the previous route or configuration.
+    with self._lock:
+      self._generation += 1
+      self._latest_pred = None
+    self._nav_lat_alpha = 0.0
+    self._last_published_frame_id = -1
+    store.write_alpamayo_plan({})
+
   def _poll_settings(self, now_s: float) -> None:
     if now_s - self._last_settings_poll < SETTINGS_POLL_S:
       return
     self._last_settings_poll = now_s
-    new_mode = store.get_alpamayo_mode()
-    new_host = store.get_alpamayo_host()
+    new_mode = store.get_alpamayo_mode() if self._usb == store.alpamayo_usb() else MODE_OFF
+    new_host = "USB" if self._usb else store.get_alpamayo_host()
     new_preset = store.get_alpamayo_preset()
     new_nav_turn_lat = store.get_alpamayo_nav_turn_lat()
     if new_mode != self._mode or new_host != self._host or new_preset != self._preset or new_nav_turn_lat != self._nav_turn_lat:
+      self._invalidate()
       self._mode = new_mode
       self._host = new_host
       self._preset = new_preset
@@ -276,13 +309,32 @@ class AlpamayoCoPilot:
     self._last_steer_deg = float(steering_angle_deg)
     if self._mode == MODE_OFF:
       return False
+    nav_text = format_nav_instruction(nav_msg)
+    # A decreasing distance is still the same maneuver. A reroute or invalid
+    # navInstruction must retire the old packet even while the worker is busy.
+    maneuver, _, road = nav_text.partition(" onto ")
+    route = (maneuver.partition(" in ")[0], road, parse_nav_turn_intent(nav_text)[0])
+    if self._route != route:
+      self._invalidate()
+      self._route = route
     if self._busy or (now_s - self._last_submit_s) < MIN_SUBMIT_INTERVAL_S:
       return False
 
-    # Copy resized RGB frames quickly (or pass numpy arrays directly in tests)
+    # Never copy camera buffers while the USB worker is waiting for a host.
+    if self._usb and not self._usb_ready:
+      with self._lock:
+        self._pending_job = {"preset": self._preset}
+        self._busy = True
+        self._last_submit_s = now_s
+      self._wake.set()
+      return True
     try:
-      wide_rgb = nv12_to_rgb_resized(buf_extra if buf_extra is not None else buf_main, CAM_SEND_W, CAM_SEND_H)
-      tele_rgb = nv12_to_rgb_resized(buf_main, CAM_SEND_W, CAM_SEND_H)
+      wide = buf_extra if buf_extra is not None else buf_main
+      if self._usb:
+        wide_rgb, tele_rgb = _snapshot(wide), _snapshot(buf_main)
+      else:
+        wide_rgb = nv12_to_rgb_resized(wide, CAM_SEND_W, CAM_SEND_H)
+        tele_rgb = nv12_to_rgb_resized(buf_main, CAM_SEND_W, CAM_SEND_H)
     except Exception as e:
       self._last_error = f"capture: {e}"
       return False
@@ -299,7 +351,8 @@ class AlpamayoCoPilot:
       "yaw_rate": float(yaw_rate_flu),
       "steering_angle_deg": float(steering_angle_deg),
       "desire": int(desire),
-      "nav_text": format_nav_instruction(nav_msg),
+      "nav_text": nav_text,
+      "generation": self._generation,
       "preset": self._preset,
       "ego_history_xyz": ego_xyz.tolist(),
       "ego_history_rot": ego_rot.tolist(),
@@ -352,7 +405,6 @@ class AlpamayoCoPilot:
 
     dt = 0.05 if self._last_apply_s is None else float(np.clip(now_s - self._last_apply_s, 0.01, 0.25))
     self._last_apply_s = now_s
-    from openpilot.frogpilot.jetlink.alpamayo_supervisor import parse_nav_turn_intent
     nav_on = bool(pred is not None and self._nav_turn_lat and not jetlink_big_active and parse_nav_turn_intent(pred.nav_text)[0] and v_ego <= 13.5)
     if nav_on:
       self._nav_lat_alpha = min(1.0, self._nav_lat_alpha + dt / 0.35)
@@ -365,7 +417,7 @@ class AlpamayoCoPilot:
       nav_lat_alpha=self._nav_lat_alpha,
       prev_steer_deg=self._last_steer_deg,
     )
-    if pred is not None and pred.frame_id != self._last_published_frame_id:
+    if pred is not None and pred.frame_id != self._last_published_frame_id and "nav_text" in telemetry:
       self._last_published_frame_id = pred.frame_id
       self._last_lat_div_3s_m = float(telemetry.get("lat_div_3s_signed_m", 0.0) or 0.0)
       self._publish_plan_packet(pred, self._last_lat_div_3s_m)
@@ -393,6 +445,7 @@ class AlpamayoCoPilot:
 
     sock: socket.socket | None = None
     sock_host: str | None = None
+    usb = None
 
     while not self._stop.is_set():
       self._wake.wait(timeout=1.0)
@@ -405,7 +458,14 @@ class AlpamayoCoPilot:
 
       try:
         target_host = self._host
-        if sock is None or sock_host != target_host:
+        if self._usb and usb is None:
+          from openpilot.frogpilot.jetlink.alpamayo_usb import AlpamayoUSB
+          usb = AlpamayoUSB()
+          usb.ping(job["preset"], reset=True)
+          self._usb_ready = True
+          self._last_error = None
+          continue
+        if not self._usb and (sock is None or sock_host != target_host):
           if sock is not None:
             try:
               sock.close()
@@ -417,9 +477,14 @@ class AlpamayoCoPilot:
           sock.settimeout(IO_TIMEOUT_S)
           sock_host = target_host
 
-        fmt_w, wide_bytes = encode_rgb_frame(job["wide_rgb"])
-        fmt_t, tele_bytes = encode_rgb_frame(job["tele_rgb"])
-        if fmt_w != fmt_t:
+        if usb is not None:
+          for key in ("wide_rgb", "tele_rgb"):
+            job[key] = nv12_to_rgb_resized(job[key], CAM_SEND_W, CAM_SEND_H)
+          fmt_w = fmt_t = "rgb"
+        else:
+          fmt_w, wide_bytes = encode_rgb_frame(job["wide_rgb"])
+          fmt_t, tele_bytes = encode_rgb_frame(job["tele_rgb"])
+        if usb is not None or fmt_w != fmt_t:
           fmt_w = "rgb"
           wide_bytes = np.ascontiguousarray(job["wide_rgb"], dtype=np.uint8).tobytes()
           tele_bytes = np.ascontiguousarray(job["tele_rgb"], dtype=np.uint8).tobytes()
@@ -442,11 +507,16 @@ class AlpamayoCoPilot:
           "wide_len": len(wide_bytes),
           "tele_len": len(tele_bytes),
         }
-        sock.sendall(pack_message(MSG_REQ, meta, wide_bytes + tele_bytes))
-        msg_type, resp_meta, payload = recv_message(sock)
+        if usb is not None:
+          msg_type, resp_meta, payload = usb.infer(meta, wide_bytes + tele_bytes)
+        else:
+          sock.sendall(pack_message(MSG_REQ, meta, wide_bytes + tele_bytes))
+          msg_type, resp_meta, payload = recv_message(sock)
         if msg_type != MSG_RESP or not resp_meta.get("ok", False):
           raise RuntimeError(resp_meta.get("error") or f"bad response type {msg_type}")
 
+        if resp_meta.get("frame_id") != job["frame_id"]:
+          raise ValueError("Alpamayo frame mismatch")
         n_steps = int(resp_meta.get("n_steps", 64))
         xyz_bytes = n_steps * 3 * 4
         yaw_bytes = n_steps * 4
@@ -457,7 +527,7 @@ class AlpamayoCoPilot:
         traj_yaw = np.frombuffer(payload[xyz_bytes:xyz_bytes + yaw_bytes], dtype=np.float32).copy()
         now_s = time.monotonic()
         pred = AlpamayoPrediction(
-          frame_id=int(resp_meta.get("frame_id", job["frame_id"])),
+          frame_id=job["frame_id"],
           capture_mono_s=job["capture_mono_s"],
           received_mono_s=now_s,
           latency_ms=float(resp_meta.get("latency_ms", (now_s - job["capture_mono_s"]) * 1000.0)),
@@ -469,15 +539,22 @@ class AlpamayoCoPilot:
           min_accel=float(resp_meta.get("min_accel", 0.0)),
           nav_text=str(job.get("nav_text", "") or ""),
         )
+        reason = validate_prediction(pred, now_s)
+        if reason:
+          raise ValueError(reason)
         with self._lock:
+          if job["generation"] != self._generation:
+            continue
           self._latest_pred = pred
           self._connected = True
           self._last_error = None
           self._frames_done += 1
-        self._publish_plan_packet(pred, self._last_lat_div_3s_m)
       except Exception as e:
         with self._lock:
           self._connected = False
+          self._usb_ready = False
+          if self._usb:
+            self._latest_pred = None
           self._last_error = f"{type(e).__name__}: {e}"
         if sock is not None:
           try:
@@ -485,12 +562,20 @@ class AlpamayoCoPilot:
           except OSError:
             pass
           sock = None
+        if usb is not None:
+          usb.close()
+          usb = None
+        if self._usb:
+          store.write_alpamayo_plan({})
+          self._stop.wait(1.0)
         if self._log is not None:
           self._log.warning("alpamayo: link error (%s)", self._last_error)
       finally:
         with self._lock:
           self._busy = False
 
+    if usb is not None:
+      usb.close()
     if sock is not None:
       try:
         sock.close()

@@ -1,15 +1,8 @@
-"""Prebuilt-safe atomic file-backed parameter store for JetLink & Alpamayo.
+"""Atomic file settings shared with JetLink's FileParams on prebuilt FrogPilot.
 
-FrogPilot's compiled branches ship a prebuilt `common/params_pyx.so` whose
-compiled key table does not include JetLink or Alpamayo keys. Storing them as
-atomic files directly inside openpilot's params directory (`/data/params/d/` on
-AGNOS, `~/.comma<OPENPILOT_PREFIX>/params/<OPENPILOT_PREFIX or d>` elsewhere,
-or `PARAMS_ROOT`) matches `params.cc`'s exact on-disk layout so:
-  - `jetlink/comma/jetlink-root.sh boot /data/params/d/JetlinkLink` works natively
-  - `jetlink/openpilot/settings.py` (`FileParams`) reads them natively
-  - Zero C++ recompilation is needed on prebuilt FrogPilot branches.
-
-Standard library only (safe to import from manager and jetlinkd).
+Params.clearAll deletes unregistered files at the root on manager start and
+drive transitions. Keep the private keys in a child directory and leave the
+manager's IsOffroad at its native location. All keys are relative to params_dir().
 """
 from __future__ import annotations
 
@@ -20,21 +13,23 @@ from pathlib import Path
 from typing import Any
 
 # JetLink keys (matching Stock.KEYS + big_model)
-KEY_JETLINK_LINK = "JetlinkLink"                 # INT: 0=off, 1=usb, 2=ios
-KEY_JETLINK_PROGRESS = "JetlinkProgress"         # JSON
-KEY_JETLINK_SPEC = "JetlinkSpec"                 # JSON
-KEY_JETLINK_CHARGE_PHONE = "JetlinkChargePhone"  # BOOL ("0"/"1")
-KEY_JETLINK_MODEL = "JetlinkModel"               # JSON ({sha256, displayName, ref})
-KEY_JETLINK_UNAVAILABLE = "JetlinkUnavailable"   # STR (offroad unavailable reason)
+KEY_JETLINK_LINK = "jetlink/JetlinkLink"                 # INT: 0=off, 1=usb, 2=ios
+KEY_JETLINK_PROGRESS = "jetlink/JetlinkProgress"         # JSON
+KEY_JETLINK_FETCH = "jetlink/JetlinkFetch"               # JSON (host model transfer)
+KEY_JETLINK_SPEC = "jetlink/JetlinkSpec"                 # JSON
+KEY_JETLINK_CHARGE_PHONE = "jetlink/JetlinkChargePhone"  # BOOL ("0"/"1")
+KEY_JETLINK_MODEL = "jetlink/JetlinkModel"               # JSON ({sha256, displayName, ref})
+KEY_JETLINK_UNAVAILABLE = "jetlink/JetlinkUnavailable"   # STR (offroad unavailable reason)
 KEY_IS_OFFROAD = "IsOffroad"                     # BOOL ("0"/"1")
 
 # Alpamayo 2 Edge VLA sidecar keys
-KEY_ALPAMAYO_MODE = "AlpamayoMode"               # INT: 0=off, 1=shadow, 2=long_assist, 3=full_plan
-KEY_ALPAMAYO_HOST = "AlpamayoHost"               # STR: "host:port" (e.g. "10.0.0.2:8765")
-KEY_ALPAMAYO_PRESET = "AlpamayoPreset"           # STR: "A2" (default ~1.87Hz near-lossless), "L4", "L2", "L1"
-KEY_ALPAMAYO_LONG_MODE = "AlpamayoLongMode"      # INT: 0=chill_alpamayo, 1=cem_alpamayo, 2=exp_alpamayo
-KEY_ALPAMAYO_CONFIRM_GO = "AlpamayoConfirmGo"    # BOOL ("0"=auto-go on green/clear VLA, "1"=always confirm non-lead stops)
-KEY_ALPAMAYO_NAV_TURN_LAT = "AlpamayoNavTurnLat" # BOOL ("1"=default ES 350-clamped nav-turn lateral handoff, "0"=off)
+KEY_ALPAMAYO_USB = "jetlink/AlpamayoUSB"
+KEY_ALPAMAYO_MODE = "jetlink/AlpamayoMode"               # INT: 0=off, 1=shadow, 2=long_assist, 3=full_plan
+KEY_ALPAMAYO_HOST = "jetlink/AlpamayoHost"               # STR: "host:port" (e.g. "10.0.0.2:8765")
+KEY_ALPAMAYO_PRESET = "jetlink/AlpamayoPreset"           # STR: "A2" (default ~1.87Hz near-lossless), "L4", "L2", "L1"
+KEY_ALPAMAYO_LONG_MODE = "jetlink/AlpamayoLongMode"      # INT: 0=chill_alpamayo, 1=cem_alpamayo, 2=exp_alpamayo
+KEY_ALPAMAYO_CONFIRM_GO = "jetlink/AlpamayoConfirmGo"    # BOOL ("0"=auto-go on green/clear VLA, "1"=always confirm non-lead stops)
+KEY_ALPAMAYO_NAV_TURN_LAT = "jetlink/AlpamayoNavTurnLat" # BOOL ("1"=default ES 350-clamped nav-turn lateral handoff, "0"=off)
 
 ALPAMAYO_MODES = ("off", "shadow", "long_assist", "full_plan")
 ALPAMAYO_PRESETS = ("A2", "L4", "L2", "L1")
@@ -45,6 +40,7 @@ DEFAULT_ALPAMAYO_PRESET = "A2"
 JSON_KEYS = frozenset({
   KEY_JETLINK_PROGRESS,
   KEY_JETLINK_SPEC,
+  KEY_JETLINK_FETCH,
   KEY_JETLINK_MODEL,
 })
 INT_KEYS = frozenset({
@@ -53,6 +49,7 @@ INT_KEYS = frozenset({
   KEY_ALPAMAYO_LONG_MODE,
 })
 BOOL_KEYS = frozenset({
+  KEY_ALPAMAYO_USB,
   KEY_JETLINK_CHARGE_PHONE,
   KEY_IS_OFFROAD,
   KEY_ALPAMAYO_CONFIRM_GO,
@@ -175,12 +172,24 @@ def remove_key(key: str, directory: Path | None = None) -> None:
     pass
 
 
+def clear_session_status() -> None:
+  """Mirror CLEAR_ON_MANAGER_START for the prebuilt's private status files."""
+  for key in (KEY_JETLINK_PROGRESS, KEY_JETLINK_FETCH, KEY_JETLINK_UNAVAILABLE):
+    remove_key(key)
+
+
 def get_jetlink_mode(directory: Path | None = None) -> int:
   val = get_value(KEY_JETLINK_LINK, directory)
   return val if isinstance(val, int) and val in (0, 1, 2) else 0
 
 
+def alpamayo_usb(directory: Path | None = None) -> bool:
+  return get_value(KEY_ALPAMAYO_USB, directory) is True and get_jetlink_mode(directory) == 1
+
+
 def get_alpamayo_mode(directory: Path | None = None) -> int:
+  if alpamayo_usb(directory):
+    return 1  # USB is shadow-only, including in the longitudinal supervisor.
   val = get_value(KEY_ALPAMAYO_MODE, directory)
   return val if isinstance(val, int) and 0 <= val < len(ALPAMAYO_MODES) else 0
 

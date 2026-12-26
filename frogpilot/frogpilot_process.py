@@ -270,6 +270,12 @@ def update_checks(model_manager, now, speed_limit_reader_models, theme_manager, 
   if not sm["deviceState"].networkMetered:
     frogpilot_utilities.run_thread_with_lock("update_maps", update_maps, (now,))
 
+    if not sm["deviceState"].started:
+      from openpilot.frogpilot.jetlink import store
+      if store.get_jetlink_mode() and not store.alpamayo_usb():
+        from openpilot.frogpilot.jetlink.catalog import catalog
+        catalog(refresh=True)
+
 def update_toggles(variables, started, model_manager, theme_manager, time_validated):
   frogpilot_toggles = variables.frogpilot_toggles
 

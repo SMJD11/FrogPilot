@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from unittest import SkipTest
 
 import numpy as np
 
@@ -22,6 +23,7 @@ def _isolated_env(tmp: Path):
   os.environ["PARAMS_ROOT"] = str(tmp / "params")
   os.environ["OPENPILOT_PREFIX"] = "test"
   os.environ["ALPAMAYO_RUNTIME_PATH"] = str(tmp / "alpamayo_runtime.json")
+  os.environ["ALPAMAYO_PLAN_PATH"] = str(tmp / "alpamayo_plan.json")
 
 
 def test_jetlink_adapter_conformance():
@@ -209,9 +211,12 @@ def test_alpamayo_tcp_end_to_end_mock():
   from openpilot.frogpilot.jetlink.alpamayo_client import AlpamayoCoPilot
   from openpilot.frogpilot.jetlink.alpamayo_fusion import T_IDXS
 
-  srv_path = Path("/Users/Safwan/Documents/alpamayo_mac_test/alpamayo2-edge/scripts/run_alpamayo_jetlink_server.py")
-  if not srv_path.exists():
-    return
+  srv_path = Path(os.environ.get("ALPAMAYO_SERVER_PATH", REPO_ROOT.parent / "alpamayo_mac_test/alpamayo2-edge/scripts/run_alpamayo_jetlink_server.py"))
+  try:
+    with srv_path.open("rb"):
+      pass
+  except (FileNotFoundError, PermissionError) as exc:
+    raise SkipTest(f"Optional external MLX server unavailable: {exc}") from exc
   spec = importlib.util.spec_from_file_location("alp_srv", str(srv_path))
   alp_srv = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(alp_srv)
@@ -271,8 +276,14 @@ if __name__ == "__main__":
     test_alpamayo_fusion_coordinate_sign_and_modes,
     test_alpamayo_tcp_end_to_end_mock,
   ]
+  skipped = 0
   for fn in tests:
     t0 = time.perf_counter()
-    fn()
+    try:
+      fn()
+    except SkipTest as exc:
+      skipped += 1
+      print(f"SKIP  {fn.__name__}: {exc}")
+      continue
     print(f"PASS  {fn.__name__} ({(time.perf_counter() - t0)*1e3:.0f} ms)")
-  print(f"\nALL {len(tests)} JETLINK + ALPAMAYO TESTS PASSED!")
+  print(f"\n{len(tests) - skipped} passed, {skipped} skipped")

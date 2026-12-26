@@ -86,7 +86,7 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     # Cut comma's USB-C draw early when JetLink is enabled so it never runs off the host port on boot
-    sudo -n bash "$DIR/jetlink/comma/jetlink-root.sh" boot /data/params/d/JetlinkLink &
+    sudo -n bash "$DIR/jetlink/comma/jetlink-root.sh" boot /data/params/d/jetlink/JetlinkLink &
     agnos_init
   fi
 
