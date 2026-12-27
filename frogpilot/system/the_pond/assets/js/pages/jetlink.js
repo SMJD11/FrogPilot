@@ -66,7 +66,8 @@ function showStatus(root, { jetlink: jl, alpamayo: al }) {
       supLine +
       (rt.cot_text ? `<br><span class="mono">CoT: ${P.esc(rt.cot_text)}</span>` : "") +
       (rt.error ? `<br><span class="mono">Last error: ${P.esc(rt.error)}</span>` : "")
-    : jl.mode === 3 ? "Waiting for Jetlink Alpamayo on the Mac." : `Idle (starts automatically onroad when Alpamayo Mode is enabled).`;
+    : !al.mode ? "Off. Alpamayo settings below are inactive."
+    : jl.mode === 3 ? "Waiting for Jetlink Alpamayo on the Mac." : "Waiting for Alpamayo.";
 
   root.querySelector("[data-jl-status]").innerHTML = `${jlWarn}
         <div class="notice">${P.ic("info")}<span>Status: <b>${jlMsg}</b>${jl.port_state ? ` · USB port: ${P.esc(jl.port_state)}` : ""}${jl.runtime && jl.runtime.active ? ` · Active model: ${P.esc(jl.runtime.name || "remote")}` : ""}${fetchLine}${jl.mode !== 3 && jl.target ? `<br>Target: ${P.esc(jl.target)} · ${jl.ready ? "Ready" : jl.downloaded ? "Downloaded, waiting for host" : "Pending"}` : ""}</span></div>`;
@@ -121,6 +122,7 @@ P.page("jetlink", {
               ${ALPAMAYO_MODES.map(([v, name, desc]) => `<option value="${v}" ${al.mode === v ? "selected" : ""}>${P.esc(name)} — ${P.esc(desc)}</option>`).join("")}
             </select>
           </label>
+          <small>Enable Alpamayo while offroad. You can turn it off during a session. The next drive starts without the Alpamayo client.</small>
           <label>Longitudinal Strategy (ES 350 Construction / Turns / Stops)
             <select data-al-long-mode style="margin-top:4px;width:100%;">
               ${ALPAMAYO_LONG_MODES.map(([v, name, desc]) => `<option value="${v}" ${(al.long_mode || 0) === v ? "selected" : ""}>${P.esc(name)} — ${P.esc(desc)}</option>`).join("")}

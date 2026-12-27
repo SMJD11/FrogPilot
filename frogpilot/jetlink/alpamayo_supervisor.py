@@ -605,6 +605,10 @@ class AlpamayoChillSupervisor:
     self._nav_lat_alpha = 0.0
     self._prev_es350_steer_deg = 0.0
 
+  @property
+  def off(self) -> bool:
+    return self._auth_mode == AUTH_OFF
+
   def _poll_settings(
     self,
     now_s: float,
@@ -721,7 +725,7 @@ class AlpamayoChillSupervisor:
     if slc_limit_mps is not None and math.isfinite(slc_limit_mps) and slc_limit_mps > 0.0:
       user_v_cap = min(user_v_cap, float(slc_limit_mps))
 
-    if not enabled:
+    if not enabled or self._auth_mode == AUTH_OFF:
       self.reset()
       self._prev_lead_present = lead_present
       dec = SupervisorDecision(active=False, apply_control=False, long_mode=self._long_mode, user_v_cap_mps=user_v_cap)
@@ -743,7 +747,7 @@ class AlpamayoChillSupervisor:
       self._vla_release_timer = 0.0
       self._smoothed_ceiling_mps = user_v_cap
 
-    # Local 20 Hz ES 350 turn envelope ALWAYS protects EPS hardware even if Alpamayo is off/stale
+    # Keep the local turn envelope available when an enabled host goes stale.
     local_ay = self.limits.constrained_lat_accel_mps2 if self._vla_speed_hold else self.limits.turn_entry_lat_accel_mps2
     local_turn_v = float("inf")
     if model_v2_x is not None and model_v2_y is not None and model_v2_yaw is not None:
@@ -758,19 +762,6 @@ class AlpamayoChillSupervisor:
 
     shed_mult = self._update_torque_shedding(lat_active, steering_pressed, eps_torque)
     torque_shed_active = shed_mult < 0.999
-
-    if self._auth_mode == AUTH_OFF:
-      self._prev_lead_present = lead_present
-      dec = SupervisorDecision(
-        active=False,
-        apply_control=False,
-        long_mode=self._long_mode,
-        user_v_cap_mps=user_v_cap,
-        turn_envelope_mps=local_turn_v,
-        torque_shed_active=torque_shed_active,
-      )
-      self.last_decision = dec
-      return dec
 
     apply_control = (self._auth_mode in (AUTH_LONG_ASSIST, AUTH_FULL_PLAN)) and long_active
 

@@ -93,6 +93,7 @@ struct FrogPilotCarEvent @0x81c2f05a394cf4af {
     trafficModeInactive @24;
     turningLeft @25;
     turningRight @26;
+    jetlinkModelSwitching @39;
 
     # Random Events
     accel30 @27;

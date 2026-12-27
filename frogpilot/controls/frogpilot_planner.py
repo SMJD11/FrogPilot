@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import math
-import time
 
 import cereal.messaging as messaging
 import numpy as np
@@ -22,17 +21,19 @@ from openpilot.frogpilot.controls.lib.frogpilot_following import FrogPilotFollow
 from openpilot.frogpilot.controls.lib.frogpilot_vcruise import FrogPilotVCruise
 from openpilot.frogpilot.controls.lib.speed_limit_filler import SpeedLimitFiller
 from openpilot.frogpilot.controls.lib.weather_checker import WeatherChecker
-from openpilot.frogpilot.jetlink.alpamayo_supervisor import AlpamayoChillSupervisor, LONG_MODE_CHILL, LONG_MODE_EXP
 
 class FrogPilotPlanner:
+  cem_class = ConditionalExperimentalMode
+  acceleration_class = FrogPilotAcceleration
+  following_class = FrogPilotFollowing
+  cruise_class = FrogPilotVCruise
+
   def __init__(self, ThemeManager, frogpilot_api):
-    self.alpamayo_supervisor = AlpamayoChillSupervisor(dt=DT_MDL)
-    self.alpamayo_decision = self.alpamayo_supervisor.last_decision
-    self.cem = ConditionalExperimentalMode(self)
-    self.frogpilot_acceleration = FrogPilotAcceleration(self)
+    self.cem = self.cem_class(self)
+    self.frogpilot_acceleration = self.acceleration_class(self)
     self.frogpilot_events = FrogPilotEvents(self, ThemeManager)
-    self.frogpilot_following = FrogPilotFollowing(self)
-    self.frogpilot_vcruise = FrogPilotVCruise(self)
+    self.frogpilot_following = self.following_class(self)
+    self.frogpilot_vcruise = self.cruise_class(self)
     self.frogpilot_weather = WeatherChecker(frogpilot_api)
     self.speed_limit_filler = SpeedLimitFiller()
 
@@ -97,41 +98,6 @@ class FrogPilotPlanner:
     self.model_length = sm["modelV2"].position.x[-1]
 
     self.lead_relevant = self.is_lead_relevant(self.lead_one, sm["carState"].standstill, v_ego)
-
-    slc_limit_mps = None
-    if frogpilot_toggles.speed_limit_controller and getattr(self.frogpilot_vcruise, "slc_target", 0) > 0:
-      v_ego_diff = max(sm["carState"].vEgoCluster, v_ego) - v_ego
-      slc_limit_mps = max(
-        max(self.frogpilot_vcruise.slc.overridden_speed, self.frogpilot_vcruise.slc_target + self.frogpilot_vcruise.slc_offset) - v_ego_diff,
-        frogpilot_variables.CRUISING_SPEED,
-      )
-
-    self.alpamayo_decision = self.alpamayo_supervisor.update(
-      now_s=time.monotonic(),
-      v_ego=v_ego,
-      v_cruise=v_cruise,
-      enabled=sm["controlsState"].enabled,
-      long_active=long_control_active,
-      lat_active=sm["carControl"].latActive,
-      standstill=sm["carState"].standstill,
-      gas_pressed=sm["carState"].gasPressed,
-      accel_pressed=self.accel_pressed,
-      steering_pressed=sm["carState"].steeringPressed,
-      left_blinker=sm["carState"].leftBlinker,
-      right_blinker=sm["carState"].rightBlinker,
-      left_bsm=sm["carState"].leftBlindspot,
-      right_bsm=sm["carState"].rightBlindspot,
-      lane_width_left=self.lane_width_left,
-      lane_width_right=self.lane_width_right,
-      eps_torque=sm["carState"].steeringTorqueEps,
-      steering_angle_deg=sm["carState"].steeringAngleDeg,
-      lead_present=self.lead_relevant,
-      lead_d_rel=float(self.lead_one.dRel) if self.lead_relevant else 999.0,
-      slc_limit_mps=slc_limit_mps,
-      model_v2_x=sm["modelV2"].position.x,
-      model_v2_y=sm["modelV2"].position.y,
-      model_v2_yaw=sm["modelV2"].orientation.z,
-    )
 
     self.frogpilot_acceleration.update(v_ego, sm, frogpilot_toggles)
 
@@ -244,14 +210,7 @@ class FrogPilotPlanner:
     frogpilotPlan.desiredFollowDistance = self.frogpilot_following.desired_follow_distance
 
     user_disabled = frogpilot_toggles.conditional_experimental_mode and self.cem.status_value == frogpilot_variables.CE_STATUS["USER_DISABLED"]
-    user_overridden = frogpilot_toggles.conditional_experimental_mode and self.cem.status_value == frogpilot_variables.CE_STATUS["USER_OVERRIDDEN"]
-    exp_mode = (self.cem.experimental_mode or self.frogpilot_vcruise.slc.experimental_mode) and not user_disabled
-    if self.alpamayo_decision.apply_control:
-      if self.alpamayo_decision.long_mode == LONG_MODE_CHILL and not user_overridden:
-        exp_mode = False
-      elif self.alpamayo_decision.long_mode == LONG_MODE_EXP and not user_disabled:
-        exp_mode = True
-    frogpilotPlan.experimentalMode = exp_mode
+    frogpilotPlan.experimentalMode = (self.cem.experimental_mode or self.frogpilot_vcruise.slc.experimental_mode) and not user_disabled
 
     frogpilotPlan.forcingStop = self.frogpilot_vcruise.forcing_stop
     frogpilotPlan.forcingStopLength = self.frogpilot_vcruise.stop_distance

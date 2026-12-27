@@ -20,7 +20,7 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.system.version import get_build_metadata, terms_version, training_version
 
 from openpilot.frogpilot.common.frogpilot_api import FrogPilotAPI
-from openpilot.frogpilot.jetlink import store as jetlink_store
+from openpilot.frogpilot.jetlink import adapter as jetlink_adapter, store as jetlink_store
 from openpilot.frogpilot.common import frogpilot_functions, frogpilot_paths, frogpilot_utilities, frogpilot_variables
 
 
@@ -177,6 +177,7 @@ def manager_thread() -> None:
   ensure_running(managed_processes.values(), False, params=params, CP=sm['carParams'], not_run=ignore, frogpilot_toggles=frogpilot_toggles)
 
   started_prev = False
+  processes = managed_processes
 
   while True:
     sm.update(1000)
@@ -198,10 +199,18 @@ def manager_thread() -> None:
     # update onroad params, which drives pandad's safety setter thread
     if started != started_prev:
       write_onroad_params(started, params)
+      # Port assignment can only change offroad. Leave the USB owner out of
+      # both watchdog polling and managerState entirely on local drives.
+      processes = managed_processes
+      if started and not jetlink_adapter.link_on():
+        processes = managed_processes.copy()
+        owner = processes.pop(jetlink_adapter.OWNER)
+        if owner.proc is not None:
+          owner.stop(block=False)
 
     started_prev = started
 
-    ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore, frogpilot_toggles=frogpilot_toggles)
+    ensure_running(processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore, frogpilot_toggles=frogpilot_toggles)
 
     # FrogPilot variables
     if frogpilot_variables.params_memory.get_bool("RestartMapd"):
@@ -209,13 +218,13 @@ def manager_thread() -> None:
       managed_processes["mapd"].restart()
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
-                       for p in managed_processes.values() if p.proc)
+                       for p in processes.values() if p.proc)
     print(running)
     cloudlog.debug(running)
 
     # send managerState
     msg = messaging.new_message('managerState', valid=True)
-    msg.managerState.processes = [p.get_process_state_msg() for p in managed_processes.values()]
+    msg.managerState.processes = [p.get_process_state_msg() for p in processes.values()]
     pm.send('managerState', msg)
 
     # Exit main loop when uninstall/shutdown/reboot is needed

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import math
 import numpy as np
 
 from openpilot.common.conversions import Conversions as CV
@@ -22,7 +21,6 @@ class FrogPilotVCruise:
     self.forcing_stop = False
     self.override_force_stop = False
     self.taco_controlling_speed = False
-    self.alpamayo_controlling_speed = False
 
     self.force_stop_timer = 0
     self.stop_distance = 0
@@ -80,18 +78,10 @@ class FrogPilotVCruise:
 
     taco_active = taco_target < v_cruise
 
-    alp_dec = getattr(self.frogpilot_planner, "alpamayo_decision", None)
-    alp_target = v_cruise
-    if sm["carControl"].longActive and alp_dec is not None and alp_dec.apply_control and math.isfinite(alp_dec.v_ceiling_mps):
-      alp_target = max(0.0, float(alp_dec.v_ceiling_mps))
-      targets.append(alp_target)
-    alp_active = alp_target < v_cruise
-
     v_cruise = min(targets)
 
     self.csc_controlling_speed = self.csc_active and self.csc_target == v_cruise
     self.taco_controlling_speed = taco_active and taco_target == v_cruise
-    self.alpamayo_controlling_speed = alp_active and alp_target == v_cruise
 
     return v_cruise
 
@@ -99,21 +89,6 @@ class FrogPilotVCruise:
     long_control_active = sm["carControl"].longActive
 
     force_stop_paused = sm["frogpilotCarState"].pauseLongitudinal or sm["frogpilotCarState"].trafficModeEnabled
-    alp_dec = getattr(self.frogpilot_planner, "alpamayo_decision", None)
-    alp_forcing_stop = bool(
-      sm["controlsState"].enabled
-      and not force_stop_paused
-      and alp_dec is not None
-      and alp_dec.apply_control
-      and alp_dec.forcing_stop
-    )
-    if alp_forcing_stop:
-      self.forcing_stop = True
-      self.override_force_stop = False
-      self.force_stop_timer = 0
-      self.stop_distance = max(0.0, float(alp_dec.forcing_stop_length_m))
-      return
-
     if not sm["controlsState"].enabled or force_stop_paused or not frogpilot_toggles.force_stops:
       self.forcing_stop = False
       self.override_force_stop = False

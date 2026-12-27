@@ -953,6 +953,7 @@ struct ModelDataV2 {
   # e2e lateral planner
   lateralPlannerSolutionDEPRECATED @25: LateralPlannerSolution;
   action @26: Action;
+  jetlinkActive @27 :Bool;  # True only for a frame produced by the remote model.
 
   struct LeadDataV2 {
     prob @0 :Float32; # probability that car is your lead at time t

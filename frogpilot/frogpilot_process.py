@@ -302,6 +302,14 @@ def update_toggles(variables, started, model_manager, theme_manager, time_valida
   if time_validated:
     frogpilot_utilities.run_thread_with_lock("backup_toggles", frogpilot_backups.backup_toggles, (frogpilot_variables.params_cache,), report=False)
 
+def create_planner(theme_manager, frogpilot_api):
+  from openpilot.frogpilot.jetlink import store
+  if store.get_alpamayo_mode():
+    from openpilot.frogpilot.jetlink.alpamayo_planner import AlpamayoPlanner
+    return AlpamayoPlanner(theme_manager, frogpilot_api)
+  return FrogPilotPlanner(theme_manager, frogpilot_api)
+
+
 def frogpilot_thread():
   set_realtime_priority(Priority.CTRL_LOW)
 
@@ -347,7 +355,7 @@ def frogpilot_thread():
     if started and not started_previously:
       frogpilot_paths.ERROR_FILE_PATH.unlink(missing_ok=True)
 
-      frogpilot_planner = FrogPilotPlanner(theme_manager, frogpilot_api)
+      frogpilot_planner = create_planner(theme_manager, frogpilot_api)
 
       stats_lock.acquire()
       frogpilot_tracking = FrogPilotTracking(frogpilot_planner, frogpilot_toggles)

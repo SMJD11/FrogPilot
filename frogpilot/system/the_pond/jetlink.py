@@ -9,7 +9,6 @@ from aiohttp import web
 
 from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
 from openpilot.frogpilot.jetlink import catalog, store
-from openpilot.frogpilot.jetlink.alpamayo_client import MSG_PING, MSG_PONG, pack_message, parse_host_port, recv_message
 from openpilot.frogpilot.system.the_pond import utilities
 
 routes = web.RouteTableDef()
@@ -47,7 +46,7 @@ def _jetlink_status_dict() -> dict:
 def _alpamayo_status_dict() -> dict:
   mode = store.get_alpamayo_mode()
   long_mode = store.get_alpamayo_long_mode()
-  runtime = store.read_alpamayo_runtime()
+  runtime = store.read_alpamayo_runtime() if mode else None
   if (not mode or not runtime or (runtime.get("host") == "USB") != store.alpamayo_usb()
       or not 0 <= time.time() - runtime.get("at", 0) < (125 if runtime.get("warming") else 3.0)):
     runtime = None
@@ -63,7 +62,7 @@ def _alpamayo_status_dict() -> dict:
     "preset": store.get_alpamayo_preset(),
     "presets": list(store.ALPAMAYO_PRESETS),
     "runtime": runtime,
-    "supervisor": store.read_alpamayo_supervisor_status(),
+    "supervisor": store.read_alpamayo_supervisor_status() if mode else None,
   }
 
 
@@ -119,8 +118,10 @@ async def update_jetlink(request):
     if store.alpamayo_usb():
       raise web.HTTPConflict(text="USB Alpamayo is shadow only")
     mode = body["alpamayo_mode"]
-    if not isinstance(mode, int) or not (0 <= mode < len(store.ALPAMAYO_MODES)):
+    if type(mode) is not int or not (0 <= mode < len(store.ALPAMAYO_MODES)):
       raise web.HTTPBadRequest(text="invalid_alpamayo_mode")
+    if mode and not store.get_alpamayo_mode() and store.get_value(store.KEY_IS_OFFROAD) is not True:
+      raise web.HTTPConflict(text="Enable Alpamayo while offroad, before the next drive")
     store.put_value(store.KEY_ALPAMAYO_MODE, mode, block=True)
 
   if "alpamayo_host" in body:
@@ -155,6 +156,7 @@ async def update_jetlink(request):
 
 @routes.post("/api/jetlink/alpamayo/ping")
 async def ping_alpamayo(request):
+  from openpilot.frogpilot.jetlink.alpamayo_client import MSG_PING, MSG_PONG, pack_message, parse_host_port, recv_message
   if store.alpamayo_usb():
     raise web.HTTPConflict(text="USB is tested automatically by jetlinkd")
   host, port = parse_host_port(store.get_alpamayo_host())

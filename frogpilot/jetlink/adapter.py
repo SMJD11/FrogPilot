@@ -29,6 +29,12 @@ def link_on() -> bool:
   return store.get_jetlink_mode() in (1, 2)
 
 
+def model_link_enabled() -> bool:
+  """Only a model link can swap models. Port assignment is fixed while onroad."""
+  from openpilot.frogpilot.jetlink import store
+  return link_on() and not store.alpamayo_usb()
+
+
 def _cloudlog():
   try:
     from openpilot.common.swaglog import cloudlog
@@ -268,7 +274,7 @@ def hooks():
 
 def should_run(started, params, CP, frogpilot_toggles=None) -> bool:
   """Manager process predicate (accepts both 3-arg JetLink and 4-arg FrogPilot signatures)."""
-  return hooks().should_run(started, params, CP)
+  return link_on() and hooks().should_run(started, params, CP)
 
 
 def record_unavailable_reason(reason: str | None) -> None:
@@ -309,6 +315,14 @@ class SmallModelBridge:
     if name.startswith("_"):
       raise AttributeError(name)
     return getattr(self._inner, name)
+
+  def prepare_frame(self, main, wide, transform, wide_transform, prepare_only):
+    from openpilot.frogpilot.jetlink.warp import register_vision_buf
+    register_vision_buf(main)
+    if wide is not main:
+      register_vision_buf(wide)
+    self.prepare_only = prepare_only
+    return {"img": main, "big_img": wide}, {"img": transform, "big_img": wide_transform}
 
   def _remap_for_inner(self, bufs, transforms):
     """Map canonical JetLink keys ('img', 'big_img') to inner model's keys (e.g. 'input_imgs', 'big_input_imgs')."""

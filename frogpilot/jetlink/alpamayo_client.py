@@ -7,7 +7,7 @@ Wire protocol (`ALPM` v1):
     - msg_type=3 (PING) / 4 (PONG)
 
 Frame processing:
-  - modeld copies frames at submission. USB resizing, image encoding and USB/TCP I/O
+  - modeld copies frames at submission. Resizing, image encoding and USB/TCP I/O
     run in a background worker.
   - Backpressure-aware: if Alpamayo is busy running inference (~717 ms on M3 Pro L4),
     intermediate 20 Hz frames are silently skipped so the Mac always sees the freshest frame.
@@ -31,6 +31,7 @@ from openpilot.frogpilot.jetlink.alpamayo_fusion import (
   AlpamayoPrediction,
   MODE_LONG_ASSIST,
   MODE_OFF,
+  MODE_SHADOW,
   flu_to_frd,
   fuse_model_output,
   validate_prediction,
@@ -227,6 +228,7 @@ class AlpamayoCoPilot:
     # The port can only be reassigned while parked, between modeld runs.
     self._usb = store.alpamayo_usb()
     self._usb_ready = False
+    self._tcp_reconnecting = False
     self._host: str = "USB" if self._usb else store.get_alpamayo_host()
     self._preset: str = store.get_alpamayo_preset()
     self._nav_turn_lat: bool = store.get_alpamayo_nav_turn_lat()
@@ -273,10 +275,17 @@ class AlpamayoCoPilot:
     store.write_alpamayo_plan({})
 
   def _poll_settings(self, now_s: float) -> None:
-    if now_s - self._last_settings_poll < SETTINGS_POLL_S:
+    if self._mode == MODE_OFF or now_s - self._last_settings_poll < SETTINGS_POLL_S:
       return
     self._last_settings_poll = now_s
     new_mode = store.get_alpamayo_mode() if self._usb == store.alpamayo_usb() else MODE_OFF
+    if new_mode == MODE_OFF:
+      # Off is terminal for this drive. Never join a network worker on modeld.
+      self._mode = MODE_OFF
+      self._stop.set()
+      self._wake.set()
+      self._invalidate()
+      return
     new_host = "USB" if self._usb else store.get_alpamayo_host()
     new_preset = store.get_alpamayo_preset()
     new_nav_turn_lat = store.get_alpamayo_nav_turn_lat()
@@ -305,10 +314,10 @@ class AlpamayoCoPilot:
   ) -> bool:
     """Non-blocking frame submission from `tinygrad_modeld` (0 ms stall when busy or off)."""
     self._poll_settings(now_s)
-    self._ego.update(now_s, v_ego, yaw_rate_flu)
-    self._last_steer_deg = float(steering_angle_deg)
     if self._mode == MODE_OFF:
       return False
+    self._ego.update(now_s, v_ego, yaw_rate_flu)
+    self._last_steer_deg = float(steering_angle_deg)
     nav_text = format_nav_instruction(nav_msg)
     # A decreasing distance is still the same maneuver. A reroute or invalid
     # navInstruction must retire the old packet even while the worker is busy.
@@ -320,8 +329,8 @@ class AlpamayoCoPilot:
     if self._busy or (now_s - self._last_submit_s) < MIN_SUBMIT_INTERVAL_S:
       return False
 
-    # Never copy camera buffers while the USB worker is waiting for a host.
-    if self._usb and not self._usb_ready:
+    # Reconnect without capturing frames. Resume with a fresh pair once ready.
+    if (self._usb and not self._usb_ready) or self._tcp_reconnecting:
       with self._lock:
         self._pending_job = {"preset": self._preset}
         self._busy = True
@@ -330,11 +339,8 @@ class AlpamayoCoPilot:
       return True
     try:
       wide = buf_extra if buf_extra is not None else buf_main
-      if self._usb:
-        wide_rgb, tele_rgb = _snapshot(wide), _snapshot(buf_main)
-      else:
-        wide_rgb = nv12_to_rgb_resized(wide, CAM_SEND_W, CAM_SEND_H)
-        tele_rgb = nv12_to_rgb_resized(buf_main, CAM_SEND_W, CAM_SEND_H)
+      tele_frame = _snapshot(buf_main)
+      wide_frame = tele_frame if wide is buf_main else _snapshot(wide)
     except Exception as e:
       self._last_error = f"capture: {e}"
       return False
@@ -344,8 +350,8 @@ class AlpamayoCoPilot:
       "frame_id": int(frame_id),
       "capture_mono_s": now_s,
       "timestamp_us": int(time.time() * 1e6),
-      "wide_rgb": wide_rgb,
-      "tele_rgb": tele_rgb,
+      "wide_frame": wide_frame,
+      "tele_frame": tele_frame,
       "v_ego": float(v_ego),
       "a_ego": float(a_ego),
       "yaw_rate": float(yaw_rate_flu),
@@ -411,17 +417,24 @@ class AlpamayoCoPilot:
     else:
       self._nav_lat_alpha = max(0.0, self._nav_lat_alpha - dt / 0.50)
 
+    # Shadow only consumes telemetry on a new prediction or a runtime write.
+    # Keep route invalidation and the navigation ramp above at model frequency.
+    new_prediction = pred is not None and pred.frame_id != self._last_published_frame_id
+    write_runtime = now_s - self._last_runtime_write >= RUNTIME_WRITE_S
+    if effective_mode == MODE_SHADOW and not (new_prediction or write_runtime):
+      return model_output
+
     fused, telemetry = fuse_model_output(
       model_output, pred, effective_mode, now_s, v_ego,
       nav_turn_lateral_enabled=(self._nav_turn_lat and not jetlink_big_active),
       nav_lat_alpha=self._nav_lat_alpha,
       prev_steer_deg=self._last_steer_deg,
     )
-    if pred is not None and pred.frame_id != self._last_published_frame_id and "nav_text" in telemetry:
+    if pred is not None and new_prediction and "nav_text" in telemetry:
       self._last_published_frame_id = pred.frame_id
       self._last_lat_div_3s_m = float(telemetry.get("lat_div_3s_signed_m", 0.0) or 0.0)
       self._publish_plan_packet(pred, self._last_lat_div_3s_m)
-    if now_s - self._last_runtime_write >= RUNTIME_WRITE_S:
+    if write_runtime:
       self._last_runtime_write = now_s
       store.write_alpamayo_runtime({
         "at": time.time(),
@@ -450,6 +463,8 @@ class AlpamayoCoPilot:
     while not self._stop.is_set():
       self._wake.wait(timeout=1.0)
       self._wake.clear()
+      if self._stop.is_set():
+        break
       with self._lock:
         job = self._pending_job
         self._pending_job = None
@@ -476,18 +491,26 @@ class AlpamayoCoPilot:
           sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
           sock.settimeout(IO_TIMEOUT_S)
           sock_host = target_host
+          self._tcp_reconnecting = False
+          if "frame_id" not in job:
+            # This was a connection-only retry. No images were queued.
+            continue
 
+        if self._stop.is_set() or job["generation"] != self._generation:
+          continue
+        # Only convert after connecting. A failed TCP retry costs no resize on modeld.
+        wide_rgb = nv12_to_rgb_resized(job["wide_frame"], CAM_SEND_W, CAM_SEND_H)
+        tele_rgb = (wide_rgb if job["wide_frame"] is job["tele_frame"] else
+                    nv12_to_rgb_resized(job["tele_frame"], CAM_SEND_W, CAM_SEND_H))
         if usb is not None:
-          for key in ("wide_rgb", "tele_rgb"):
-            job[key] = nv12_to_rgb_resized(job[key], CAM_SEND_W, CAM_SEND_H)
           fmt_w = fmt_t = "rgb"
         else:
-          fmt_w, wide_bytes = encode_rgb_frame(job["wide_rgb"])
-          fmt_t, tele_bytes = encode_rgb_frame(job["tele_rgb"])
+          fmt_w, wide_bytes = encode_rgb_frame(wide_rgb)
+          fmt_t, tele_bytes = encode_rgb_frame(tele_rgb)
         if usb is not None or fmt_w != fmt_t:
           fmt_w = "rgb"
-          wide_bytes = np.ascontiguousarray(job["wide_rgb"], dtype=np.uint8).tobytes()
-          tele_bytes = np.ascontiguousarray(job["tele_rgb"], dtype=np.uint8).tobytes()
+          wide_bytes = np.ascontiguousarray(wide_rgb, dtype=np.uint8).tobytes()
+          tele_bytes = np.ascontiguousarray(tele_rgb, dtype=np.uint8).tobytes()
 
         meta = {
           "frame_id": job["frame_id"],
@@ -507,6 +530,8 @@ class AlpamayoCoPilot:
           "wide_len": len(wide_bytes),
           "tele_len": len(tele_bytes),
         }
+        if self._stop.is_set() or job["generation"] != self._generation:
+          continue
         if usb is not None:
           msg_type, resp_meta, payload = usb.infer(meta, wide_bytes + tele_bytes)
         else:
@@ -553,6 +578,7 @@ class AlpamayoCoPilot:
         with self._lock:
           self._connected = False
           self._usb_ready = False
+          self._tcp_reconnecting = not self._usb
           if self._usb:
             self._latest_pred = None
           self._last_error = f"{type(e).__name__}: {e}"
@@ -587,3 +613,13 @@ class AlpamayoCoPilot:
     self._wake.set()
     if self._thread is not None and self._thread.is_alive():
       self._thread.join(timeout=1.5)
+
+
+def process_frame(client, output, nav_sm, frame_id, main, wide, v_ego, car_state, desire, big_active):
+  nav_sm.update(0)
+  now = time.monotonic()
+  yaw_rate = float(output["pose"][0, 5]) if "pose" in output else 0.
+  client.submit(now_s=now, frame_id=frame_id, buf_main=main, buf_extra=wide, v_ego=v_ego,
+                a_ego=float(car_state.aEgo), yaw_rate_flu=-yaw_rate, steering_angle_deg=float(car_state.steeringAngleDeg),
+                desire=int(desire), nav_msg=current_navigation(nav_sm, now))
+  return client.apply(output, now, v_ego, jetlink_big_active=big_active)

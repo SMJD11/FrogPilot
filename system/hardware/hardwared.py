@@ -215,7 +215,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   # FrogPilot variables
   frogpilot_toggles = frogpilot_variables.get_frogpilot_toggles()
 
-  jetlink_hooks = jetlink_adapter.hooks()
+  jetlink_hooks = None
   jetlink_reason_prev: str | None = None
   shutdown_since: float | None = None
 
@@ -325,7 +325,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     startup_conditions["completed_training"] = params.get("CompletedTrainingVersion") == training_version
     startup_conditions["not_driver_view"] = not params.get_bool("IsDriverViewEnabled")
     startup_conditions["not_taking_snapshot"] = not params.get_bool("IsTakingSnapshot")
-    startup_conditions["not_powering_off"] = shutdown_since is None
+    if shutdown_since is not None:
+      startup_conditions["not_powering_off"] = False
 
     # must be at an engageable thermal band to go onroad
     startup_conditions["device_temp_engageable"] = thermal_status < ThermalStatus.red
@@ -429,14 +430,23 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # Check if we need to shut down (coordinate clean Jetson power-off via JetLink, capped at 30s)
     should_shutdown = power_monitor.should_shutdown(onroad_conditions["ignition"], in_car, unforced_off_ts, started_seen, frogpilot_toggles)
-    if should_shutdown and shutdown_since is None:
-      shutdown_since = time.monotonic()
-    capped = shutdown_since is not None and time.monotonic() - shutdown_since > JETLINK_SHUTDOWN_CAP_S
-    if jetlink_hooks.shutdown_step(should_shutdown, f"offroad since {off_ts}") or capped:
+    if not should_start or not should_start_prev:
+      if not jetlink_adapter.link_on():
+        jetlink_hooks = None
+      elif jetlink_hooks is None:
+        jetlink_hooks = jetlink_adapter.hooks()
+    if jetlink_hooks is not None:
+      if should_shutdown and shutdown_since is None:
+        shutdown_since = time.monotonic()
+      capped = shutdown_since is not None and time.monotonic() - shutdown_since > JETLINK_SHUTDOWN_CAP_S
+      should_shutdown = jetlink_hooks.shutdown_step(should_shutdown, f"offroad since {off_ts}") or capped
+    elif shutdown_since is not None:
+      should_shutdown = True
+    if should_shutdown:
       cloudlog.warning(f"shutting device down, offroad since {off_ts}")
       params.put_bool("DoShutdown", True)
 
-    jetlink_reason = jetlink_hooks.reason()
+    jetlink_reason = jetlink_hooks.reason() if jetlink_hooks is not None else None
     if jetlink_reason != jetlink_reason_prev:
       jetlink_reason_prev = jetlink_reason
       jetlink_adapter.record_unavailable_reason(jetlink_reason)

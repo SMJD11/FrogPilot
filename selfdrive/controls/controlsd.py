@@ -35,7 +35,6 @@ from openpilot.system.hardware import HARDWARE
 
 from openpilot.frogpilot.common import frogpilot_utilities, frogpilot_variables
 from openpilot.frogpilot.controls.lib.neural_network_feedforward import LatControlNNFF
-from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
 
 SOFT_DISABLE_TIME = 3  # seconds
 LDW_MIN_SPEED = 31 * CV.MPH_TO_MS
@@ -45,7 +44,7 @@ CAMERA_OFFSET = 0.04
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
 TESTING_CLOSET = "TESTING_CLOSET" in os.environ
-IGNORE_PROCESSES = {"loggerd", "encoderd", "statsd", jetlink_adapter.OWNER}
+IGNORE_PROCESSES = {"loggerd", "encoderd", "statsd"}
 
 ThermalStatus = log.DeviceState.ThermalStatus
 State = log.ControlsState.OpenpilotState
@@ -71,6 +70,8 @@ SHOWN_ONCE_EVENTS = {EventName.belowSteerSpeed, EventName.resumeRequired}
 
 
 class Controls:
+  track_model_swaps = False
+
   def __init__(self, CI=None):
     self.params = Params()
 
@@ -137,8 +138,6 @@ class Controls:
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
     self.events = Events()
-    self.jetlink_hooks = jetlink_adapter.hooks()
-    self.jetlink_swaps = self.jetlink_hooks.swap_events(DT_CTRL)
 
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
@@ -214,7 +213,7 @@ class Controls:
     self.has_menu = self.CP.carName == "gm" and not (self.CP.flags & GMFlags.NO_CAMERA.value or self.CP.carFingerprint in CC_ONLY_CAR)
 
     self.frogpilot_AM = AlertManager()
-    self.frogpilot_events = Events(frogpilot=True)
+    self.frogpilot_events = Events(frogpilot=True, jetlink=self.track_model_swaps)
 
     self.frogpilot_toggles = frogpilot_variables.get_frogpilot_toggles()
     self.lat_smooth_seconds = frogpilot_utilities.get_model_lat_smooth_seconds(self.frogpilot_toggles.model)
@@ -402,23 +401,10 @@ class Controls:
     elif not CS.canValid and (any(ps.ignitionLine or ps.ignitionCan for ps in self.sm['pandaStates']) or not self.frogpilot_toggles.force_onroad):
       self.events.add(EventName.canError)
 
-    # JetLink model swap tracking: hold entry for 1s after a swap and suppress transient frame-drop faults
-    jetlink_settling = False
-    if self.jetlink_swaps is not None:
-      model_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
-      rt = self.jetlink_hooks.runtime()
-      big_active = bool(rt and rt.active)
-      in_control = (self.enabled or self.sm['frogpilotCarState'].alwaysOnLateralEnabled or
-                    self.sm['frogpilotCarState'].alwaysOnLateralAllowed)
-      swap_flags = self.jetlink_swaps.update(model_ok, big_active, in_control)
-      jetlink_settling = bool(self.jetlink_swaps.settling)
-      if swap_flags.no_entry:
-        self.events.add(EventName.controlsInitializing)
-
     # generic catch-all. ideally, a more specific event should be added above instead
     has_disable_events = self.contains_event_type(ET.NO_ENTRY) and self.contains_event_type(ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE)
     no_system_errors = (not has_disable_events) or (len(self.events) == num_events)
-    if not self.sm.all_checks() and no_system_errors and not jetlink_settling:
+    if not self.sm.all_checks() and no_system_errors:
       if not self.sm.all_alive():
         self.events.add(EventName.commIssue)
       elif not self.sm.all_freq_ok():
@@ -485,7 +471,7 @@ class Controls:
         self.distance_traveled = 0
       self.distance_traveled += CS.vEgo * DT_CTRL
 
-      if self.sm['modelV2'].frameDropPerc > 20 and not jetlink_settling:
+      if self.sm['modelV2'].frameDropPerc > 20:
         self.events.add(EventName.modeldLagging)
 
     # FrogPilot variables
@@ -1066,9 +1052,42 @@ class Controls:
       t.join()
 
 
+class JetLinkControls(Controls):
+  track_model_swaps = True
+
+  def __init__(self, CI=None):
+    super().__init__(CI)
+    from openpilot.frogpilot.jetlink import adapter
+    self.jetlink_swaps = adapter.hooks().swap_events(DT_CTRL)
+
+  def update_events(self, CS):
+    super().update_events(CS)
+    if self.initialized and not self.CP.passive:
+      self.update_jetlink_events()
+
+  def update_jetlink_events(self):
+    if self.jetlink_swaps is None:
+      return
+
+    model_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
+    big = self.sm["modelV2"].jetlinkActive
+    in_control = (self.enabled or self.sm['frogpilotCarState'].alwaysOnLateralEnabled or
+                  self.sm['frogpilotCarState'].alwaysOnLateralAllowed)
+    # Use the source of the actual frame, without polling USB or status files.
+    flags = self.jetlink_swaps.update(model_ok, big, in_control, "running" if big else "none")
+    if flags.no_entry:
+      # card treats controlsInitializing as a startup signal. Reusing it here
+      # would stop outgoing CAN and reinitialize the car interface on every join.
+      self.frogpilot_events.add(FrogPilotEventName.jetlinkModelSwitching)
+
+
 def main():
+  from openpilot.frogpilot.jetlink import adapter
+  if adapter.link_on():
+    IGNORE_PROCESSES.add(adapter.OWNER)
+  controls_class = JetLinkControls if adapter.model_link_enabled() else Controls
   config_realtime_process(4, Priority.CTRL_HIGH)
-  controls = Controls()
+  controls = controls_class()
   controls.controlsd_thread()
 
 

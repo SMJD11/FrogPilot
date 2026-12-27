@@ -1,6 +1,7 @@
 """Exercise the picker and Mapbox-to-ALPM path without device-specific binaries."""
 import socket
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import pytest
 
 from jetlink.openpilot.models import Models
 from jetlink.registry.index import NetworkError, parse_index
-from openpilot.frogpilot.jetlink import adapter, catalog, store
+from openpilot.frogpilot.jetlink import adapter, alpamayo_client, catalog, store
 from openpilot.frogpilot.jetlink.alpamayo_client import (
   AlpamayoCoPilot, current_navigation, format_nav_instruction, MSG_REQ, MSG_RESP, pack_message, recv_message,
 )
@@ -22,9 +23,190 @@ def isolated(tmp_path, monkeypatch):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path / "params"))
   monkeypatch.setenv("ALPAMAYO_PLAN_PATH", str(tmp_path / "plan"))
   monkeypatch.setenv("ALPAMAYO_RUNTIME_PATH", str(tmp_path / "runtime"))
+  monkeypatch.setenv("ALPAMAYO_SUPERVISOR_PATH", str(tmp_path / "supervisor"))
   monkeypatch.setattr(adapter._adapter_class(), "model_root", lambda self: tmp_path / "models")
   monkeypatch.setattr(catalog, "_retry_after", 0)
   monkeypatch.setattr(catalog, "_refresh_error", None)
+
+
+@pytest.mark.parametrize("link,usb,expected", [(0, False, False), (1, False, True), (1, True, False), (2, False, True)])
+def test_model_link_port_assignment(isolated, link, usb, expected):
+  store.put_value(store.KEY_JETLINK_LINK, link)
+  store.put_value(store.KEY_ALPAMAYO_USB, usb)
+  assert adapter.model_link_enabled() is expected
+
+
+def test_ios_join_and_unplug_with_alpamayo_off(isolated, monkeypatch):
+  from unittest.mock import Mock
+  from jetlink.openpilot.joining import JoiningModelState
+
+  store.put_value(store.KEY_JETLINK_LINK, 2)
+  store.put_value(store.KEY_JETLINK_CHARGE_PHONE, True)
+  store.put_value(store.KEY_ALPAMAYO_MODE, 0)
+  store.put_value(store.KEY_ALPAMAYO_PRESET, "A2")
+  assert adapter.model_link_enabled() and not store.get_alpamayo_mode()
+  # Exercise the real join, engagement interlock, handover and fallback.
+  # Substitute only the USB peer, background I/O and inference.
+  monkeypatch.setattr(JoiningModelState, "_join_loop", lambda self: None)
+  monkeypatch.setattr(JoiningModelState, "_write_loop", lambda self: None)
+  engaged = False
+  reset = Mock()
+  small = SimpleNamespace(run=Mock(return_value="local"), lat_delay=0., chestnut=False)
+  bridge = adapter.SmallModelBridge(small)
+  register = Mock()
+  monkeypatch.setattr("openpilot.frogpilot.jetlink.warp.register_vision_buf", register)
+  big = SimpleNamespace(run=Mock(return_value="remote"), lat_delay=0., behind=False, chestnut=True)
+  in_control = Mock(side_effect=lambda: engaged)
+  joined = JoiningModelState(bridge, Mock(), lambda *args: big, reset_small=reset, progress=Mock(),
+                             log=Mock(), in_control=in_control)
+
+  def run():
+    if joined.chestnut or joined.big_model_available:
+      frames, warps = bridge.prepare_frame(1, 2, 3, 4, False)
+      return joined.run(frames, warps, {})
+    return small.run({}, {}, {}, False)
+
+  try:
+    for _ in range(12000):
+      assert run() == "local" and not joined.chestnut
+    register.assert_not_called()
+    in_control.assert_not_called()
+    assert small.run.call_count == 12000
+    assert joined.handovers == 0
+    for cycle in range(3):
+      engaged = True
+      joined._joined = (Mock(), Mock())
+      joined._available = True
+      for _ in range(5):
+        assert run() == "local" and not joined.chestnut
+      assert joined.big_model_state == "ready"
+      engaged = False
+      big.run.side_effect = None
+      assert run() == "remote" and joined.chestnut
+      big.run.side_effect = ConnectionError("disconnected")
+      assert run() == "local" and not joined.chestnut
+      assert not joined.big_model_available
+      assert reset.call_count == cycle + 1
+      assert joined.handovers == 2 * (cycle + 1)
+  finally:
+    joined.close()
+
+
+def test_disable_stops_tcp_worker_and_ignores_settings(isolated, monkeypatch):
+  store.put_value(store.KEY_ALPAMAYO_MODE, MODE_SHADOW)
+  client = AlpamayoCoPilot()
+  store.put_value(store.KEY_ALPAMAYO_MODE, 0)
+  base = {}
+  try:
+    assert client.apply(base, 10, 0) is base
+    client._thread.join(timeout=2)
+    assert not client._thread.is_alive()
+    monkeypatch.setattr(store, "get_alpamayo_mode", lambda: pytest.fail("polled mode after Off"))
+    monkeypatch.setattr(client._ego, "update", lambda *a: pytest.fail("updated motion history after Off"))
+    assert not client.submit(now_s=20., frame_id=100, buf_main=None, buf_extra=None, v_ego=0., a_ego=0.,
+                             yaw_rate_flu=0., steering_angle_deg=0., desire=0)
+    assert client.apply(base, 20, 0) is base
+  finally:
+    client.close()
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_tcp_resize_after_connect_on_worker(isolated, monkeypatch, online):
+  store.put_value(store.KEY_ALPAMAYO_MODE, MODE_SHADOW)
+  ready = threading.Event()
+  calls = []
+  def connect(*args, **kwargs):
+    if not online:
+      raise ConnectionRefusedError("offline")
+    assert ready.wait(2)
+    return SimpleNamespace(setsockopt=lambda *a: None, settimeout=lambda *a: None, close=lambda: None,
+                           sendall=lambda data: None)
+
+  def resize(frame, w, h):
+    calls.append((threading.get_ident(), frame.data[0], frame.stride, frame.uv_offset))
+    return np.zeros((h, w, 3), np.uint8)
+
+  monkeypatch.setattr(socket, "create_connection", connect)
+  monkeypatch.setattr(alpamayo_client, "nv12_to_rgb_resized", resize)
+  monkeypatch.setattr(alpamayo_client, "recv_message", lambda sock: (MSG_RESP, {"ok": True, "frame_id": 7}, bytes(1024)))
+  buffers = [SimpleNamespace(width=4, height=2, stride=8, uv_offset=16, data=bytearray([n]*24)) for n in (1, 2)]
+  client = AlpamayoCoPilot()
+  try:
+    assert client.submit(now_s=time.monotonic(), frame_id=7, buf_main=buffers[0], buf_extra=buffers[1],
+                         v_ego=0, a_ego=0, yaw_rate_flu=0, steering_angle_deg=0, desire=0)
+    for buf in buffers:
+      buf.data[0] = 0
+    ready.set()
+    end = time.monotonic() + 3
+    while client._busy and time.monotonic() < end:
+      time.sleep(.01)
+    assert not client._busy
+    if online:
+      assert calls == [(client._thread.ident, n, 8, 16) for n in (2, 1)]
+      assert client._connected
+    else:
+      assert not calls and "offline" in client._last_error
+  finally:
+    ready.set()
+    client.close()
+
+
+def test_tcp_retries_without_capturing_stale_frames(isolated, monkeypatch):
+  store.put_value(store.KEY_ALPAMAYO_MODE, MODE_SHADOW)
+  monkeypatch.setattr(alpamayo_client, "MIN_SUBMIT_INTERVAL_S", 0)
+  captured = []
+  sent = []
+  attempts = iter([False, False, True])
+
+  def connect(*args, **kwargs):
+    if not next(attempts):
+      raise TimeoutError("offline")
+    return SimpleNamespace(setsockopt=lambda *a: None, settimeout=lambda *a: None, close=lambda: None, sendall=sent.append)
+
+  def snapshot(frame):
+    captured.append(int(frame[0, 0, 0]))
+    return frame.copy()
+
+  monkeypatch.setattr(socket, "create_connection", connect)
+  monkeypatch.setattr(alpamayo_client, "_snapshot", snapshot)
+  monkeypatch.setattr(alpamayo_client, "recv_message", lambda sock: (MSG_RESP, {"ok": True, "frame_id": 4}, bytes(1024)))
+  client = AlpamayoCoPilot()
+  try:
+    for i in range(1, 5):
+      frame = np.full((320, 576, 3), i, np.uint8)
+      assert client.submit(now_s=time.monotonic(), frame_id=i, buf_main=frame, buf_extra=None,
+                           v_ego=0, a_ego=0, yaw_rate_flu=0, steering_angle_deg=0, desire=0)
+      end = time.monotonic() + 3
+      while client._busy and time.monotonic() < end:
+        time.sleep(.01)
+      assert not client._busy
+      if i < 4:
+        assert captured == [1] and not sent and not client._connected
+    assert captured == [1, 4] and len(sent) == 1
+    assert client._connected and client._latest_pred.frame_id == 4
+  finally:
+    client.close()
+
+
+@pytest.mark.parametrize("mode,expected", [(MODE_SHADOW, [1, 2, 2]), (MODE_LONG_ASSIST, [1, 1, 2, 2, 2])])
+def test_only_shadow_skips_repeated_telemetry(isolated, monkeypatch, mode, expected):
+  store.put_value(store.KEY_ALPAMAYO_MODE, mode)
+  calls = []
+  def fuse(base, pred, *args, **kwargs):
+    calls.append(pred.frame_id)
+    return base, {"nav_text": "Follow lane"}
+
+  monkeypatch.setattr(alpamayo_client, "fuse_model_output", fuse)
+  client = AlpamayoCoPilot()
+  monkeypatch.setattr(client, "_publish_plan_packet", lambda *a: None)
+  try:
+    base = {}
+    for t, frame in [(10, 1), (10.05, 1), (10.1, 2), (10.15, 2), (10.5, 2)]:
+      client._latest_pred = SimpleNamespace(frame_id=frame, nav_text="Follow lane")
+      assert client.apply(base, t, 10) is base
+    assert calls == expected
+  finally:
+    client.close()
 
 
 def test_picker_cache_and_provisioning(isolated, monkeypatch):
@@ -299,6 +481,15 @@ def test_pond_usb_selection_and_exit(isolated, monkeypatch):
   state = update(jetlink_mode=1)
   assert state["jetlink"]["mode_name"] == "usb" and state["alpamayo"]["mode"] == 0
   assert not store.alpamayo_usb()
+  update(jetlink_mode=2, alpamayo_mode=MODE_SHADOW)
+  store.put_value(store.KEY_IS_OFFROAD, False)
+  store.write_alpamayo_supervisor_status({"active": True})
+  state = update(alpamayo_mode=0)
+  assert state["jetlink"]["mode_name"] == "ios"
+  assert state["alpamayo"]["supervisor"] is None and state["alpamayo"]["runtime"] is None
+  with pytest.raises(web.HTTPConflict):
+    update(alpamayo_mode=MODE_SHADOW)
+  assert store.get_alpamayo_mode() == 0
 
 
 def test_owner_reserves_usb_and_releases_parked_borrower(monkeypatch):

@@ -54,10 +54,14 @@ FROGPILOT_EVENT_NAME = {v: k for k, v in FrogPilotEventName.schema.enumerants.it
 
 
 class Events:
-  def __init__(self, frogpilot=False):
+  def __init__(self, frogpilot=False, jetlink=False):
     # FrogPilot variables
     self.event_names = FROGPILOT_EVENT_NAME if frogpilot else EVENT_NAME
     self.event_table = FROGPILOT_EVENTS if frogpilot else EVENTS
+    if frogpilot and jetlink:
+      self.event_table = {**self.event_table, FrogPilotEventName.jetlinkModelSwitching: {
+        ET.NO_ENTRY: NoEntryAlert("JetLink model switching"),
+      }}
     self.event_type = custom.FrogPilotCarEvent if frogpilot else car.CarEvent
 
     self.events: list[int] = []

@@ -139,15 +139,6 @@ class ConditionalExperimentalMode:
       return True
 
     if self.stop_light_detected and frogpilot_toggles.conditional_stop_lights:
-      alp_dec = getattr(self.frogpilot_planner, "alpamayo_decision", None)
-      # In Mode B (CEM + Alpamayo), let Alpamayo veto false comma-model phantom red-light stops
-      if alp_dec is not None and alp_dec.apply_control and alp_dec.cem_vote_experimental is False:
-        return False
-      self.status_value = frogpilot_variables.CE_STATUS["STOP_LIGHT"]
-      return True
-
-    alp_dec = getattr(self.frogpilot_planner, "alpamayo_decision", None)
-    if alp_dec is not None and alp_dec.apply_control and alp_dec.cem_vote_experimental is True:
       self.status_value = frogpilot_variables.CE_STATUS["STOP_LIGHT"]
       return True
 
