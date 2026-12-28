@@ -7,10 +7,12 @@ resident USB gadget owner (verified by `jetlink.openpilot.testing.check_adapter`
 from __future__ import annotations
 
 import functools
+import time
 from pathlib import Path
 
 API = 4
 OWNER = "jetlinkd"
+JETLINK_SHUTDOWN_CAP_S = 30.
 UNSUPPORTED = "Jetlink requires a comma 3 or comma 3X"
 
 
@@ -191,30 +193,37 @@ def _adapter_class():
       return FrogPilotFrameWarp(cam_w, cam_h, model_w, model_h, cl_context=cl_ctx)
 
     def small_reset(self, small):
-      """Zero FrogPilot ModelStateV7 (NTS), CombinedModelState, or ModelState history in place."""
+      """Prepare the local history reset before allowing a remote model to join."""
       inner = getattr(small, "_inner", small)
+      arrays = list(inner.numpy_inputs.values())
+      arrays.append(inner.prev_desire)
+      if hasattr(inner, "full_input_queues"):
+        arrays.extend(inner.full_input_queues.q.values())
+        arrays.append(inner.full_prev_desired_curv)
+
+      # The combined model's captured graph references these exact buffers.
+      # Map them once, as in StarPilot. Never compile tensor assignments or
+      # allocate replacement queues on a disconnect. If mapping fails, attach()
+      # declines the join and modeld continues running the original local model.
+      devices = {}
+      for tensor in getattr(inner, "states", {}).values():
+        import numpy as np
+        from tinygrad import Device
+        buf = tensor.uop.base.buffer
+        if not buf.is_initialized():
+          raise ValueError("JetLink: local model state is not allocated")
+        view = buf.as_buffer(force_zero_copy=True)
+        if view.readonly or view.nbytes != buf.nbytes:
+          raise ValueError("JetLink: local model state cannot be reset in place")
+        arrays.append(np.frombuffer(view, dtype=np.uint8))
+        devices[buf.device] = Device[buf.device]
+      sync = tuple(device.synchronize for device in devices.values())
 
       def reset():
-        prev_desire = getattr(inner, "prev_desire", None)
-        if prev_desire is not None:
-          prev_desire.fill(0)
-        numpy_inputs = getattr(inner, "numpy_inputs", None)
-        if isinstance(numpy_inputs, dict):
-          for arr in numpy_inputs.values():
-            arr.fill(0)
-        full_q = getattr(inner, "full_input_queues", None)
-        if full_q is not None and hasattr(full_q, "reset"):
-          full_q.reset()
-        full_curv = getattr(inner, "full_prev_desired_curv", None)
-        if full_curv is not None:
-          full_curv.fill(0)
-        states = getattr(inner, "states", None)
-        if isinstance(states, dict):
-          for tensor in states.values():
-            try:
-              tensor.assign(0).realize()
-            except Exception:
-              pass
+        for synchronize in sync:
+          synchronize()
+        for array in arrays:
+          array.fill(0)
 
       return reset
 
@@ -275,6 +284,22 @@ def hooks():
 def should_run(started, params, CP, frogpilot_toggles=None) -> bool:
   """Manager process predicate (accepts both 3-arg JetLink and 4-arg FrogPilot signatures)."""
   return link_on() and hooks().should_run(started, params, CP)
+
+
+def offroad_step(should_shutdown: bool, since: float | None, off_ts: float | None) -> tuple[bool, float | None, str | None]:
+  """Offroad alert and bounded Jetson power-off. Only the USB model host can be a Jetson."""
+  from openpilot.frogpilot.jetlink import store
+  mode = store.get_jetlink_mode()
+  link = hooks() if mode else None
+  reason = link.reason() if link else None
+  if mode != 1 or store.alpamayo_usb():
+    # A mode change cannot cancel a power-off already committed by hardwared.
+    return should_shutdown or since is not None, since, reason
+  if should_shutdown and since is None:
+    since = time.monotonic()
+  capped = since is not None and time.monotonic() - since >= JETLINK_SHUTDOWN_CAP_S
+  # The first step clears a stale request even when there is no power-off.
+  return link.shutdown_step(should_shutdown, f"offroad since {off_ts}") or capped, since, reason
 
 
 def record_unavailable_reason(reason: str | None) -> None:

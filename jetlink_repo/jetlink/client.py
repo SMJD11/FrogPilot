@@ -85,6 +85,7 @@ class JetlinkClient:
                name: str | None = None, want_hidden: bool | None = None):
     self.t = transport
     self.deadline = deadline
+    self._phone_cable = False
     # Flag.WANT_HIDDEN on every frame; see RAW_PRED_ENV
     self.want_hidden = bool(os.environ.get(RAW_PRED_ENV)) if want_hidden is None else want_hidden
     # Who the server logs this connection as. The nonce is per client object,
@@ -260,7 +261,15 @@ class JetlinkClient:
     self._in_flight.clear()
     self.last_output = None
     self.frames_lost = 0
-    self.t.send_json(P.Msg.HELLO_REQ, seq, {'client': client})
+    # A suspended phone can leave its USB network socket open but unread.
+    # Preserve the existing write policy on the Mac/Jetson bulk endpoints.
+    self._phone_cable = isinstance(self.t, Transport) and bool(link and link.get("kind") == "cable")
+    if self._phone_cable and timeout is not None:
+      started = time.perf_counter()
+      self.t.send_json(P.Msg.HELLO_REQ, seq, {'client': client}, timeout=timeout)
+      timeout = max(0., timeout - (time.perf_counter() - started))
+    else:
+      self.t.send_json(P.Msg.HELLO_REQ, seq, {'client': client})
     resp = json.loads(bytes(self._expect(P.Msg.HELLO_RESP, seq, timeout).payload))
     self._take_datagrams(resp)
     self.frame_parts = bool(resp.get('frame_parts'))
@@ -288,7 +297,11 @@ class JetlinkClient:
   def ping(self, timeout: float = 1.0) -> float:
     seq = self._next_seq()
     t0 = time.perf_counter()
-    self.t.send(P.Msg.PING, seq)
+    if self._phone_cable and timeout is not None:
+      self.t.send(P.Msg.PING, seq, timeout=timeout)
+      timeout = max(0., timeout - (time.perf_counter() - t0))
+    else:
+      self.t.send(P.Msg.PING, seq)
     self._expect(P.Msg.PONG, seq, timeout)
     return time.perf_counter() - t0
 
@@ -515,7 +528,12 @@ class JetlinkClient:
         # whole), else on the stream its parts are on.
         behind_datagrams = preloaded and self._ahead_by_datagram == frame_id and self.t.datagrams
         if behind_datagrams or (skip_if_busy and self.t.datagrams and not preloaded):
-          self.t.send_datagrams(P.Msg.INFER_REQ, seq, parts)
+          # A full phone queue must not block the frame loop. An incomplete
+          # datagram frame is discarded by the receiver when the next starts.
+          if not self.t.send_datagrams(P.Msg.INFER_REQ, seq, parts, wait=not skip_if_busy):
+            if skip_if_busy:
+              return None
+            raise LinkError("could not send required frame datagrams")
         elif skip_if_busy:
           if not self.t.try_send(P.Msg.INFER_REQ, seq, parts, timeout=timeout):
             return None   # the seq is skipped; replies are matched by seq, not counted

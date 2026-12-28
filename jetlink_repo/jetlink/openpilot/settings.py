@@ -94,10 +94,10 @@ class Settings:
     return True if value is None else value
 
   def charge_phone(self) -> bool:
-    """Is an iPhone on a direct cable asked to charge from the comma? Off when
-    the param is unset or the fork declares none."""
+    """Allow a new power-role request only with explicit offroad confirmation.
+    Unlike offroad(), a missing startup param must not authorize charging."""
     key = self.keys.charge_phone
-    return bool(key) and self.params.get_bool(key) is True
+    return bool(key) and self.params.get_bool(key) is True and self.params.get_bool(self.keys.offroad) is True
 
   def marks(self) -> dict[str, int]:
     """When each watched param last changed, by key; 0 for one that is unset."""

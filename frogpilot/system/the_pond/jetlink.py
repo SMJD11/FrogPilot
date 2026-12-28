@@ -95,6 +95,12 @@ async def get_jetlink(request):
 async def update_jetlink(request):
   body = await utilities.read_json(request)
 
+  if "charge_phone" in body:
+    if type(body["charge_phone"]) is not bool:
+      raise web.HTTPBadRequest(text="invalid_charge_phone")
+    if body["charge_phone"] and store.get_value(store.KEY_IS_OFFROAD) is not True:
+      raise web.HTTPConflict(text="Enable phone charging while offroad")
+
   if "jetlink_mode" in body:
     mode = body["jetlink_mode"]
     if type(mode) is not int or mode not in (0, 1, 2, 3):

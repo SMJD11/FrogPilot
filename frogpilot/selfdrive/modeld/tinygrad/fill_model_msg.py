@@ -17,7 +17,7 @@ class PublishState:
 
 def fill_xyzt(builder, t, x, y, z, x_std=None, y_std=None, z_std=None):
   builder.t = t
-  builder.x = x.tolist()
+  builder.x = x if isinstance(x, list) else x.tolist()
   builder.y = y.tolist()
   builder.z = z.tolist()
   if x_std is not None:
@@ -42,9 +42,20 @@ def fill_xyvat(builder, t, x, y, v, a, x_std=None, y_std=None, v_std=None, a_std
   if a_std is not None:
     builder.aStd = a_std.tolist()
 
+# The sample times and degree never change. Prepare NumPy polyfit's scaled
+# design matrix once and solve the same least-squares problem on each frame.
+_basis = np.polynomial.polynomial.polyvander(ModelConstants.T_IDXS, ModelConstants.POLY_PATH_DEGREE)
+_scale = np.sqrt(np.square(_basis.T).sum(axis=1))
+_design = _basis / _scale
+_rcond = len(_basis) * np.finfo(_basis.dtype).eps
+
+
 def fill_xyz_poly(builder, degree, x, y, z):
   xyz = np.stack([x, y, z], axis=1)
-  coeffs = np.polynomial.polynomial.polyfit(ModelConstants.T_IDXS, xyz, deg=degree)
+  if degree == ModelConstants.POLY_PATH_DEGREE and xyz.dtype in (np.float32, np.float64):
+    coeffs = np.linalg.lstsq(_design, xyz, rcond=_rcond)[0] / _scale[:, None]
+  else:
+    coeffs = np.polynomial.polynomial.polyfit(ModelConstants.T_IDXS, xyz, deg=degree)
   builder.xCoefficients = coeffs[:, 0].tolist()
   builder.yCoefficients = coeffs[:, 1].tolist()
   builder.zCoefficients = coeffs[:, 2].tolist()
@@ -110,7 +121,7 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
   modelV2.init('laneLines', 4)
   for i in range(4):
     lane_line = modelV2.laneLines[i]
-    fill_xyzt(lane_line, LINE_T_IDXS, np.array(ModelConstants.X_IDXS), net_output_data['lane_lines'][0,i,:,0], net_output_data['lane_lines'][0,i,:,1])
+    fill_xyzt(lane_line, LINE_T_IDXS, ModelConstants.X_IDXS, net_output_data['lane_lines'][0,i,:,0], net_output_data['lane_lines'][0,i,:,1])
   modelV2.laneLineStds = net_output_data['lane_lines_stds'][0,:,0,0].tolist()
   modelV2.laneLineProbs = net_output_data['lane_lines_prob'][0,1::2].tolist()
 
@@ -120,7 +131,7 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
   modelV2.init('roadEdges', 2)
   for i in range(2):
     road_edge = modelV2.roadEdges[i]
-    fill_xyzt(road_edge, LINE_T_IDXS, np.array(ModelConstants.X_IDXS), net_output_data['road_edges'][0,i,:,0], net_output_data['road_edges'][0,i,:,1])
+    fill_xyzt(road_edge, LINE_T_IDXS, ModelConstants.X_IDXS, net_output_data['road_edges'][0,i,:,0], net_output_data['road_edges'][0,i,:,1])
   modelV2.roadEdgeStds = net_output_data['road_edges_stds'][0,:,0,0].tolist()
 
   # leads

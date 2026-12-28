@@ -28,8 +28,6 @@ from openpilot.system.version import terms_version, training_version
 from openpilot.frogpilot.common import frogpilot_variables
 from openpilot.frogpilot.jetlink import adapter as jetlink_adapter
 
-JETLINK_SHUTDOWN_CAP_S = 30.
-
 ThermalStatus = log.DeviceState.ThermalStatus
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
@@ -215,7 +213,6 @@ def hardware_thread(end_event, hw_queue) -> None:
   # FrogPilot variables
   frogpilot_toggles = frogpilot_variables.get_frogpilot_toggles()
 
-  jetlink_hooks = None
   jetlink_reason_prev: str | None = None
   shutdown_since: float | None = None
 
@@ -430,26 +427,14 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # Check if we need to shut down (coordinate clean Jetson power-off via JetLink, capped at 30s)
     should_shutdown = power_monitor.should_shutdown(onroad_conditions["ignition"], in_car, unforced_off_ts, started_seen, frogpilot_toggles)
-    if not should_start or not should_start_prev:
-      if not jetlink_adapter.link_on():
-        jetlink_hooks = None
-      elif jetlink_hooks is None:
-        jetlink_hooks = jetlink_adapter.hooks()
-    if jetlink_hooks is not None:
-      if should_shutdown and shutdown_since is None:
-        shutdown_since = time.monotonic()
-      capped = shutdown_since is not None and time.monotonic() - shutdown_since > JETLINK_SHUTDOWN_CAP_S
-      should_shutdown = jetlink_hooks.shutdown_step(should_shutdown, f"offroad since {off_ts}") or capped
-    elif shutdown_since is not None:
-      should_shutdown = True
+    if not should_start:
+      should_shutdown, shutdown_since, jetlink_reason = jetlink_adapter.offroad_step(should_shutdown, shutdown_since, off_ts)
+      if jetlink_reason != jetlink_reason_prev:
+        jetlink_reason_prev = jetlink_reason
+        jetlink_adapter.record_unavailable_reason(jetlink_reason)
     if should_shutdown:
       cloudlog.warning(f"shutting device down, offroad since {off_ts}")
       params.put_bool("DoShutdown", True)
-
-    jetlink_reason = jetlink_hooks.reason() if jetlink_hooks is not None else None
-    if jetlink_reason != jetlink_reason_prev:
-      jetlink_reason_prev = jetlink_reason
-      jetlink_adapter.record_unavailable_reason(jetlink_reason)
 
     msg.deviceState.started = started_ts is not None
     msg.deviceState.startedMonoTime = int(1e9*(started_ts or 0))

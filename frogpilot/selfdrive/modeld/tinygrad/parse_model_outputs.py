@@ -2,19 +2,19 @@ import numpy as np
 from openpilot.frogpilot.selfdrive.modeld.tinygrad.constants import ModelConstants
 
 def safe_exp(x, out=None):
-  # -11 is around 10**14, more causes float16 overflow
-  return np.exp(np.clip(x, -np.inf, 11), out=out)
+  # Only the upper bound is finite. Keep the float16 overflow guard.
+  return np.exp(np.minimum(x, 11), out=out)
 
 def sigmoid(x):
   return 1. / (1. + safe_exp(-x))
 
 def softmax(x, axis=-1):
-  x -= np.max(x, axis=axis, keepdims=True)
+  x -= x.max(axis=axis, keepdims=True)
   if x.dtype == np.float32 or x.dtype == np.float64:
     safe_exp(x, out=x)
   else:
     x = safe_exp(x)
-  x /= np.sum(x, axis=axis, keepdims=True)
+  x /= x.sum(axis=axis, keepdims=True)
   return x
 
 class Parser:

@@ -178,6 +178,7 @@ def manager_thread() -> None:
 
   started_prev = False
   processes = managed_processes
+  stopping_owner = None
 
   while True:
     sm.update(1000)
@@ -202,11 +203,15 @@ def manager_thread() -> None:
       # Port assignment can only change offroad. Leave the USB owner out of
       # both watchdog polling and managerState entirely on local drives.
       processes = managed_processes
+      stopping_owner = None
       if started and not jetlink_adapter.link_on():
         processes = managed_processes.copy()
-        owner = processes.pop(jetlink_adapter.OWNER)
-        if owner.proc is not None:
-          owner.stop(block=False)
+        stopping_owner = processes.pop(jetlink_adapter.OWNER)
+
+    if stopping_owner is not None:
+      stopping_owner.stop(block=False)
+      if stopping_owner.proc is None:
+        stopping_owner = None
 
     started_prev = started
 

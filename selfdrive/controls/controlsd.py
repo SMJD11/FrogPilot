@@ -1054,6 +1054,7 @@ class Controls:
 
 class JetLinkControls(Controls):
   track_model_swaps = True
+  jetlink_big = False
 
   def __init__(self, CI=None):
     super().__init__(CI)
@@ -1069,8 +1070,12 @@ class JetLinkControls(Controls):
     if self.jetlink_swaps is None:
       return
 
-    model_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
-    big = self.sm["modelV2"].jetlinkActive
+    # A gap is not a handback. Let the normal fault checks handle it and
+    # wait for a valid model frame before announcing a source change.
+    model_ok = self.sm.seen['modelV2'] and self.sm.alive['modelV2'] and self.sm.valid['modelV2']
+    if model_ok:
+      self.jetlink_big = self.sm["modelV2"].jetlinkActive
+    big = self.jetlink_big
     in_control = (self.enabled or self.sm['frogpilotCarState'].alwaysOnLateralEnabled or
                   self.sm['frogpilotCarState'].alwaysOnLateralAllowed)
     # Use the source of the actual frame, without polling USB or status files.
@@ -1079,6 +1084,8 @@ class JetLinkControls(Controls):
       # card treats controlsInitializing as a startup signal. Reusing it here
       # would stop outgoing CAN and reinitialize the car interface on every join.
       self.frogpilot_events.add(FrogPilotEventName.jetlinkModelSwitching)
+    if flags.link_lost and model_ok and not big:
+      self.frogpilot_events.add(FrogPilotEventName.jetlinkLocalFallback)
 
 
 def main():

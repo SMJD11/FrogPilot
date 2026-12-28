@@ -17,6 +17,8 @@ Set the connection mode under **The Pond → JetLink & Alpamayo** with the devic
 - [Mac](https://github.com/zoompilot/jetlink/blob/main/docs/macos-app.md) — select **USB Computer**. Keep Jetlink running on an awake Apple silicon Mac with macOS 15 or later.
 - [iPhone or iPad](https://github.com/zoompilot/jetlink/blob/main/docs/iphone-app.md) — select **iPhone / iPad**. The experimental app needs iOS or iPadOS 26.1 or later, Local Network permission, USB 3 support, and an unlocked foreground session.
 
+Phone charging is optional. The USB owner requests it only in iPhone mode after confirming offroad status and a successful USB input-current limit operation. Existing charging can continue onroad. This does not control initial USB-C negotiation. If connecting a phone causes a restart, leave JetLink disabled pending diagnosis. See the [JetLink troubleshooting guide](https://github.com/zoompilot/jetlink/blob/main/docs/iphone-app.md#troubleshooting).
+
 Use separate comma power and a USB 3 data cable. The upstream guide covers comma 3X and 4. Check for USB 3 connectivity in the host app, then verify the target and preparation status in The Pond. A ready engine and an active driving model are different states. The native zoompilot indicator and alerts do not all exist on this prebuilt fork.
 
 For small-model plus Alpamayo replay, use the [Jetlink Alpamayo Mac build and setup guide](../../tools/jetlink_macos/README.md). Choose **Mac · Alpamayo USB** in The Pond. The local small model stays primary, the Mac warms up while parked, and the USB channel is shadow only. This is a custom Mac build. The upstream Mac and iOS apps do not serve Alpamayo.

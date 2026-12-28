@@ -107,8 +107,9 @@ P.page("jetlink", {
           <label class="switch">
             <input type="checkbox" data-jl-charge ${jl.charge_phone ? "checked" : ""}>
             <span class="track"></span>
-            <span>Charge iPhone / iPad over USB-C</span>
-          </label>`}
+            <span>Charge iPhone / iPad over USB-C (starts offroad only)</span>
+          </label>
+          <div>Connect only while parked. Charging can continue onroad. If connecting the phone restarts the comma, disconnect while parked and leave JetLink off pending diagnosis.</div>`}
         </div>
       </section>
 

@@ -59,9 +59,14 @@ class Events:
     self.event_names = FROGPILOT_EVENT_NAME if frogpilot else EVENT_NAME
     self.event_table = FROGPILOT_EVENTS if frogpilot else EVENTS
     if frogpilot and jetlink:
-      self.event_table = {**self.event_table, FrogPilotEventName.jetlinkModelSwitching: {
-        ET.NO_ENTRY: NoEntryAlert("JetLink model switching"),
-      }}
+      self.event_table = {
+        **self.event_table,
+        FrogPilotEventName.jetlinkModelSwitching: {ET.NO_ENTRY: NoEntryAlert("JetLink model switching")},
+        FrogPilotEventName.jetlinkLocalFallback: {
+          ET.WARNING: Alert("JetLink switched to local model", "", AlertStatus.normal, AlertSize.small,
+                            Priority.LOWEST, VisualAlert.none, AudibleAlert.none, .2),
+        },
+      }
     self.event_type = custom.FrogPilotCarEvent if frogpilot else car.CarEvent
 
     self.events: list[int] = []

@@ -13,7 +13,7 @@ from openpilot.selfdrive.controls.lib.events import ET, Events
 
 class Messages(dict):
   alive = valid = {"modelV2": True}
-  seen = {"onroadEvents": True}
+  seen = {"onroadEvents": True, "modelV2": True}
 
   def all_alive(self, services):
     return all(s in self for s in services)
@@ -82,6 +82,23 @@ class TestJetlinkHandover(unittest.TestCase):
     self.device.pm.send.assert_not_called()
     self.assertFalse(self.device.initialized_prev)
 
+  def test_seven_short_joins_do_not_interrupt_card(self):
+    # Model source transitions only. No CAN payloads or driving data.
+    c = self.controls
+    ticks = 0
+    for active_ticks in (85, 690, 53, 56, 81, 112, 59):
+      for remote, count in [(True, active_ticks), (False, 100)]:
+        c.sm["modelV2"].jetlinkActive = remote
+        for _ in range(count):
+          c.events.clear()
+          c.frogpilot_events.clear()
+          c.update_jetlink_events()
+          self.step()
+          ticks += 1
+          self.assertTrue(self.device.initialized_prev)
+          self.assertEqual(self.device.pm.send.call_count, ticks)
+    self.device.CI.init.assert_not_called()
+
   def test_local_frames_and_repeated_connections(self):
     c = self.controls
     for _ in range(3):
@@ -107,6 +124,29 @@ class TestJetlinkHandover(unittest.TestCase):
         c.state_transition(self.cs)
         self.assertEqual(c.state, log.ControlsState.OpenpilotState.softDisabling)
         self.assertIn(ET.SOFT_DISABLE, c.current_alert_types)
+
+  def test_invalid_frame_is_not_a_handback(self):
+    c = self.controls
+    c.update_jetlink_events()
+    c.enabled = True
+    c.sm["modelV2"].jetlinkActive = False
+    c.sm.valid = {"modelV2": False}
+    c.frogpilot_events.clear()
+    c.update_jetlink_events()
+    self.assertTrue(c.jetlink_big)
+    self.assertFalse(c.frogpilot_events.contains(ET.WARNING))
+
+    c.sm.valid["modelV2"] = True
+    c.frogpilot_events.clear()
+    c.update_jetlink_events()
+    event, = c.frogpilot_events.to_msg()
+    self.assertEqual(event.name, "jetlinkLocalFallback")
+    self.assertTrue(event.warning)
+    self.assertFalse(event.noEntry)
+    self.assertFalse(c.jetlink_big)
+    self.step()
+    self.device.CI.init.assert_not_called()
+    self.assertEqual(self.device.pm.send.call_args.args[0], "sendcan")
 
   def test_fault_during_swap_remains_an_immediate_disable(self):
     c = self.controls

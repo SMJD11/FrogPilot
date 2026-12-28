@@ -481,8 +481,14 @@ def test_pond_usb_selection_and_exit(isolated, monkeypatch):
   state = update(jetlink_mode=1)
   assert state["jetlink"]["mode_name"] == "usb" and state["alpamayo"]["mode"] == 0
   assert not store.alpamayo_usb()
-  update(jetlink_mode=2, alpamayo_mode=MODE_SHADOW)
+  state = update(jetlink_mode=2, alpamayo_mode=MODE_SHADOW, charge_phone=True)
+  assert state["jetlink"]["charge_phone"] is True
   store.put_value(store.KEY_IS_OFFROAD, False)
+  with pytest.raises(web.HTTPConflict):
+    update(charge_phone=True)
+  with pytest.raises(web.HTTPBadRequest):
+    update(charge_phone="false")
+  assert update(charge_phone=False)["jetlink"]["charge_phone"] is False
   store.write_alpamayo_supervisor_status({"active": True})
   state = update(alpamayo_mode=0)
   assert state["jetlink"]["mode_name"] == "ios"

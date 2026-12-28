@@ -429,7 +429,7 @@ class JoiningModelState:
       self._drops += 1
     with self._lock:
       self._retired = (big, why)
-    self._back_off()
+    self._back_off(behind=why == BEHIND)
     self._active = self._small
     self._handed_over()
     self._loading = True
@@ -475,7 +475,7 @@ class JoiningModelState:
     except Exception:
       self._log.exception("jetlink: could not say why the link is left")
 
-  def _back_off(self) -> None:
+  def _back_off(self, *, behind: bool = False) -> None:
     """Push the next attempt out, further each time one fails on its heels.
 
     Each failed cycle is a swap frame, a demote frame and the alerts that go
@@ -489,10 +489,14 @@ class JoiningModelState:
     if stable:
       self._replugged = False   # a new streak may skip a backoff for a replug again
     self._joined_at = 0.0
-    if self._failures <= QUICK_RETRIES:
+    # A host still connected but missing deadlines needs time to recover.
+    # Keep one fast retry, then spend the cooldown on the local model. Leave
+    # actual cable loss, replug detection and the frame deadlines unchanged.
+    quick = 1 if behind else QUICK_RETRIES
+    if self._failures <= quick:
       delay = REJOIN_DELAY_QUICK
     else:
-      delay = min(REJOIN_DELAY * 2 ** (self._failures - QUICK_RETRIES - 1), REJOIN_DELAY_MAX)
+      delay = min(REJOIN_DELAY * 2 ** (self._failures - quick - 1), REJOIN_DELAY_MAX)
     self._rejoin_at = time.monotonic() + delay
     self._rejoin.set()
     self._log.warning("jetlink: next attempt in %.0f s (failure %d, link held %.0f s, drop %d, lag %d this drive)",

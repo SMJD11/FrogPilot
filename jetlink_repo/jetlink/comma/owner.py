@@ -878,9 +878,15 @@ class Owner:
     """A step with the link on, for an iPhone or not."""
     self.ensure_lender()
     # before anything is presented: a C-to-C host has to find a device here.
-    # The charging param is read every step; turned off, a phone already
-    # charging keeps charging until the next plug
-    self.port.update(configured=self.configured, charge=ios and self.settings.charge_phone())
+    # A failed USB input-current cut must not be followed by a request to
+    # source phone power. Never initiate charging during a drive. Port.update
+    # leaves existing charging alone and still handles loss of the link.
+    charge = ios and self.cut and offroad and self.settings.charge_phone()
+    # configured is the PREVIOUS poll, for watch_the_port's edge detection.
+    # Do not start a swap on a stale enumeration or while switching from USB.
+    if charge and self.configured:
+      charge = self.built_ios is True and gadget.host_attached()
+    self.port.update(configured=self.configured, charge=charge)
 
     if self.switch_mode(offroad, ios):
       return
@@ -899,7 +905,8 @@ class Owner:
 
     # before the worker gate: hardwared waits 25 s for this and a build in
     # flight takes minutes, so a shutdown request cannot queue behind one
-    reason = gadget.pending_shutdown()
+    # A stale request must never take the endpoints from an onroad borrower.
+    reason = gadget.pending_shutdown() if offroad else None
     if reason is not None and not self.lender.lent:
       if self.worker_running():
         if self.shutting_down:

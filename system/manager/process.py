@@ -241,10 +241,29 @@ class PythonProcess(ManagerProcess):
 
 
 class RestartingPythonProcess(PythonProcess):
-  """Starts its process again after it dies; upstream's start() leaves a dead one dead."""
+  """JetLink owner. Never wait for a previous USB owner during a manager tick."""
+  stop_deadline: float | None = None
+
+  def stop(self, retry=True, block=True, sig=None):
+    if block or self.proc is None or self.proc.exitcode is not None:
+      self.stop_deadline = None
+      return super().stop(retry, block, sig)
+    # ManagerProcess.stop joins for five seconds on the second nonblocking
+    # call. Give this child the same grace period across ticks instead.
+    if not self.shutting_down:
+      self.stop_deadline = time.monotonic() + 5.
+      return super().stop(retry, False, sig)
+    if retry and self.stop_deadline is not None and time.monotonic() >= self.stop_deadline:
+      self.signal(signal.SIGKILL)
+      self.stop_deadline = None
+    return None
+
   def start(self) -> None:
-    if self.proc is not None and self.proc.exitcode is not None:
-      self.stop()
+    if self.proc is not None:
+      if self.shutting_down or self.proc.exitcode is not None:
+        self.stop(block=False)
+      if self.proc is not None:
+        return
     super().start()
 
 
