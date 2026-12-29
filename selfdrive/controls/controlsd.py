@@ -1090,9 +1090,10 @@ class JetLinkControls(Controls):
 
 def main():
   from openpilot.frogpilot.jetlink import adapter
-  if adapter.link_on():
+  link = adapter.link_on()
+  if link:
     IGNORE_PROCESSES.add(adapter.OWNER)
-  controls_class = JetLinkControls if adapter.model_link_enabled() else Controls
+  controls_class = JetLinkControls if link else Controls
   config_realtime_process(4, Priority.CTRL_HIGH)
   controls = controls_class()
   controls.controlsd_thread()

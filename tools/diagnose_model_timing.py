@@ -23,7 +23,7 @@ MAX_SEGMENT = 512 * 1024 * 1024
 CAMERAS = ('roadCameraState', 'wideRoadCameraState')
 CHAIN = ('cameraOdometry', 'liveCalibration', 'liveDelay', 'liveTorqueParameters')
 # Labels only. Both October branches span more than one catalog revision.
-KNOWN_BRANCHES = {'NTS-Oct31', 'NTS-Oct31-JetLink-Alpamayo', 'FrogPilot'}
+KNOWN_BRANCHES = {'NTS-Oct31', 'NTS-Oct31-JL', 'NTS-Oct31-Alpa', 'NTS-Oct31-JetLink-Alpamayo', 'FrogPilot'}
 # MODEL_LIST_VERSION at each verified commit, independent of the branch name.
 CATALOG_BY_COMMIT = {
   '6609781916bfd20ccdad37c3069929efec0cdf5a': 'v20',

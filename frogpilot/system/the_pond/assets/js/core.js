@@ -401,7 +401,7 @@ const NAV = [
   ] },
   { group: "Settings", items: [
     { id: "models", label: "Driving Models", icon: "models" },
-    { id: "jetlink", label: "JetLink & Alpamayo", icon: "models" },
+    { id: "jetlink", label: "JetLink", icon: "models" },
     { id: "keys", label: "Keys", icon: "keys" },
     { id: "maps", label: "Speed Limit Maps", icon: "maps" },
     { id: "startup", label: "Startup Alert", icon: "startup" },

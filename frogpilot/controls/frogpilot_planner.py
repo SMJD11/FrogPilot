@@ -23,17 +23,12 @@ from openpilot.frogpilot.controls.lib.speed_limit_filler import SpeedLimitFiller
 from openpilot.frogpilot.controls.lib.weather_checker import WeatherChecker
 
 class FrogPilotPlanner:
-  cem_class = ConditionalExperimentalMode
-  acceleration_class = FrogPilotAcceleration
-  following_class = FrogPilotFollowing
-  cruise_class = FrogPilotVCruise
-
   def __init__(self, ThemeManager, frogpilot_api):
-    self.cem = self.cem_class(self)
-    self.frogpilot_acceleration = self.acceleration_class(self)
+    self.cem = ConditionalExperimentalMode(self)
+    self.frogpilot_acceleration = FrogPilotAcceleration(self)
     self.frogpilot_events = FrogPilotEvents(self, ThemeManager)
-    self.frogpilot_following = self.following_class(self)
-    self.frogpilot_vcruise = self.cruise_class(self)
+    self.frogpilot_following = FrogPilotFollowing(self)
+    self.frogpilot_vcruise = FrogPilotVCruise(self)
     self.frogpilot_weather = WeatherChecker(frogpilot_api)
     self.speed_limit_filler = SpeedLimitFiller()
 

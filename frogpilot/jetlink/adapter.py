@@ -31,12 +31,6 @@ def link_on() -> bool:
   return store.get_jetlink_mode() in (1, 2)
 
 
-def model_link_enabled() -> bool:
-  """Only a model link can swap models. Port assignment is fixed while onroad."""
-  from openpilot.frogpilot.jetlink import store
-  return link_on() and not store.alpamayo_usb()
-
-
 def _cloudlog():
   try:
     from openpilot.common.swaglog import cloudlog
@@ -254,16 +248,8 @@ def owner_config():
 
 
 def main():
-  import sys
   from jetlink.openpilot.owner import main as run_owner
-  from openpilot.frogpilot.jetlink import store
-
-  def usb_worker():
-    if store.alpamayo_usb():
-      return [sys.executable, "-m", "openpilot.frogpilot.jetlink.alpamayo_usb"]
-    return None
-
-  run_owner(owner_config(), usb_worker=usb_worker)
+  run_owner(owner_config())
 
 
 @functools.cache
@@ -292,7 +278,7 @@ def offroad_step(should_shutdown: bool, since: float | None, off_ts: float | Non
   mode = store.get_jetlink_mode()
   link = hooks() if mode else None
   reason = link.reason() if link else None
-  if mode != 1 or store.alpamayo_usb():
+  if mode != 1:
     # A mode change cannot cancel a power-off already committed by hardwared.
     return should_shutdown or since is not None, since, reason
   if should_shutdown and since is None:

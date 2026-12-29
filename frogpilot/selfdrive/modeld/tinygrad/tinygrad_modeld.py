@@ -379,14 +379,8 @@ def main(demo=False, *, cleanup=None):
 
   cloudlog.warning("tinygrad_modeld init")
 
-  from openpilot.frogpilot.jetlink import adapter, store
-  hooks = adapter.hooks() if adapter.model_link_enabled() else None
-  alpamayo = None
-  if store.get_alpamayo_mode():
-    from openpilot.frogpilot.jetlink.alpamayo_client import AlpamayoCoPilot, process_frame
-    alpamayo = AlpamayoCoPilot(log=cloudlog)
-    cleanup.callback(alpamayo.close)
-    nav_sm = SubMaster(["navInstruction"])
+  from openpilot.frogpilot.jetlink import adapter
+  hooks = adapter.hooks() if adapter.link_on() else None
 
   def attach_link(small, context, camera):
     # Wait for the camera and local model before testing USB readiness. All
@@ -584,11 +578,6 @@ def main(demo=False, *, cleanup=None):
 
       if big_active:
         modelv2_send.modelV2.jetlinkActive = True
-      if alpamayo is not None:
-        model_output = process_frame(alpamayo, model_output, nav_sm, meta_main.frame_id, buf_main, buf_extra,
-                                     v_ego, sm["carState"], desire, big_active)
-        if not alpamayo.mode:
-          alpamayo = nav_sm = None
 
       if not sm["carControl"].latActive and (combined_model or big_active):
         prev_action.desiredCurvature = sm["controlsState"].curvature

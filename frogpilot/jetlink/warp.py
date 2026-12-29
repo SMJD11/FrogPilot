@@ -87,47 +87,6 @@ def _nv12_to_yuv6(nv12_flat: np.ndarray, cam_w: int, cam_h: int,
   return out
 
 
-def nv12_to_rgb_resized(buf: Any, dst_w: int, dst_h: int) -> np.ndarray:
-  """Fast NV12 VisionBuf (or ndarray) -> RGB uint8 (dst_h, dst_w, 3) for Alpamayo 2 Edge."""
-  if isinstance(buf, np.ndarray):
-    raw = buf
-    w, h = dst_w, dst_h
-    if raw.ndim == 3 and raw.shape[2] == 3:
-      try:
-        import cv2
-        return cv2.resize(raw, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
-      except ImportError:
-        ys = np.linspace(0, raw.shape[0] - 1, dst_h, dtype=np.int32)
-        xs = np.linspace(0, raw.shape[1] - 1, dst_w, dtype=np.int32)
-        return np.ascontiguousarray(raw[np.ix_(ys, xs)])
-  else:
-    w = int(getattr(buf, "width", 1928))
-    h = int(getattr(buf, "height", 1208))
-    stride = int(getattr(buf, "stride", w))
-    uv_offset = int(getattr(buf, "uv_offset", stride * h))
-    flat = np.frombuffer(buf.data, dtype=np.uint8)
-    y_rows = flat[:stride * h].reshape(h, stride)[:, :w]
-    uv_rows = flat[uv_offset:uv_offset + stride * (h // 2)].reshape(h // 2, stride)[:, :w]
-    nv12 = np.vstack([y_rows, uv_rows])
-    try:
-      import cv2
-      rgb = cv2.cvtColor(nv12, cv2.COLOR_YUV2RGB_NV12)
-      return cv2.resize(rgb, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
-    except ImportError:
-      # Fast vectorized BT.601 fallback on downsampled grid
-      ys = np.linspace(0, h - 1, dst_h, dtype=np.int32)
-      xs = np.linspace(0, w - 1, dst_w, dtype=np.int32)
-      y = y_rows[np.ix_(ys, xs)].astype(np.float32)
-      uv = uv_rows.reshape(h // 2, w // 2, 2)[np.ix_(ys // 2, xs // 2)].astype(np.float32)
-      u = uv[:, :, 0] - 128.0
-      v = uv[:, :, 1] - 128.0
-      r = np.clip(y + 1.402 * v, 0, 255).astype(np.uint8)
-      g = np.clip(y - 0.344136 * u - 0.714136 * v, 0, 255).astype(np.uint8)
-      b = np.clip(y + 1.772 * u, 0, 255).astype(np.uint8)
-      return np.stack([r, g, b], axis=-1)
-  raise ValueError("Unsupported buffer type for nv12_to_rgb_resized")
-
-
 class FrogPilotFrameWarp:
   """Implements `jetlink.openpilot.interface.FrameWarp` for FrogPilot 0.9.7."""
 

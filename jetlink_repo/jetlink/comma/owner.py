@@ -174,9 +174,7 @@ def _changed(seen: dict[str, int], marks: dict[str, int]) -> str | None:
 
 class Owner:
   def __init__(self, worker: Sequence[str], cwd: str | None = None, env: Mapping[str, str] | None = None, *,
-               settings, chestnut_ids, fetcher: Sequence[str] | None = None, usb_worker=None):
-    self.usb_worker = usb_worker
-    self.auxiliary = None
+               settings, chestnut_ids, fetcher: Sequence[str] | None = None):
     # the provisioning run: its argv, its working directory, and what it gets
     # over this process's environment
     self.worker_argv = list(worker)
@@ -752,16 +750,7 @@ class Owner:
     # each read is a file; take them once and pass them down
     mode = self.mode = self.settings.mode()
     offroad = self.settings.offroad()
-    # A fork may reserve the bulk endpoints for a different USB borrower.
-    auxiliary = self.usb_worker() if mode == 'usb' and self.usb_worker else None
-    if auxiliary != self.auxiliary:
-      self.stop_worker()
-      self.auxiliary = auxiliary
-      self.next_worker = 0.0
-    if auxiliary:
-      self.stop_fetch()
-    else:
-      self.fetch_step(mode, offroad)
+    self.fetch_step(mode, offroad)
     # over Wi-Fi modeld dials the phone itself and the USB port is not ours:
     # no gadget, no run, no tuning, as with the link off. The owner stays up
     # for its heartbeat, which the panels and the offroad alert read
@@ -908,15 +897,6 @@ class Owner:
     self.attached = gadget.host_attached()
     self.watch_the_port()
     self.ensure_steered(offroad)
-
-    if self.auxiliary:
-      self.hold(ios)
-      if not offroad or not self.attached:
-        self.stop_worker()
-      elif not self.worker_running() and not self.lender.lent and time.monotonic() >= self.next_worker:
-        self.next_worker = time.monotonic() + 3
-        self.worker = self._spawn(self.auxiliary, 'USB warmup')
-      return
 
     # before the worker gate: hardwared waits 25 s for this and a build in
     # flight takes minutes, so a shutdown request cannot queue behind one
@@ -1211,4 +1191,3 @@ class Owner:
         forget_start(born)
         self.born = None
     gadget.log.warning("jetlink: stopped")
-

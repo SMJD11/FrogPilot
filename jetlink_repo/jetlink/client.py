@@ -289,11 +289,6 @@ class JetlinkClient:
     self.t.send_json(P.Msg.STATE_REQ, seq, {})
     return json.loads(bytes(self._expect(P.Msg.STATE_RESP, seq, timeout).payload))
 
-  def alpamayo(self, packet: bytes, timeout: float) -> bytes:
-    seq = self._next_seq()
-    self.t.send(P.Msg.ALPAMAYO_REQ, seq, (packet,), timeout=2.0)
-    return bytes(self._expect(P.Msg.ALPAMAYO_RESP, seq, timeout).payload)
-
   def ping(self, timeout: float = 1.0) -> float:
     seq = self._next_seq()
     t0 = time.perf_counter()

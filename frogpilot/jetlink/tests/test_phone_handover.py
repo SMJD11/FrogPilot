@@ -72,7 +72,7 @@ def test_charge_request_requires_confirmed_offroad_and_draw_cut(tmp_path, monkey
 
 @pytest.mark.parametrize("ios", [True, False])
 def test_onroad_owner_ignores_stale_shutdown(ios):
-  owner = Mock(cut=False, configured=False, auxiliary=None)
+  owner = Mock(cut=False, configured=False)
   owner.switch_mode.return_value = False
   owner.lender.lent = False
   with patch.object(port.gadget, "host_attached", return_value=True), \
@@ -84,11 +84,10 @@ def test_onroad_owner_ignores_stale_shutdown(ios):
   owner.hold.assert_called_once_with(ios)
 
 
-@pytest.mark.parametrize("mode,aux", [(0, False), (1, True), (2, False)])
-def test_non_jetson_modes_do_not_wait_for_remote_shutdown(tmp_path, monkeypatch, mode, aux):
+@pytest.mark.parametrize("mode", [0, 2])
+def test_non_jetson_modes_do_not_wait_for_remote_shutdown(tmp_path, monkeypatch, mode):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
   store.put_value(store.KEY_JETLINK_LINK, mode)
-  store.put_value(store.KEY_ALPAMAYO_USB, aux)
   with patch.object(adapter, "hooks") as hooks:
     for requested in (False, True):
       assert adapter.offroad_step(requested, None, 1.)[:2] == (requested, None)
