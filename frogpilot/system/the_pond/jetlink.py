@@ -14,15 +14,36 @@ from openpilot.frogpilot.system.the_pond import utilities
 routes = web.RouteTableDef()
 
 
+def _link_diagnostics(mode):
+  try:
+    from jetlink.comma import gadget
+    from jetlink.openpilot.status import owner_record
+  except ImportError:
+    return None, {}
+  power = None
+  if mode == 2:
+    _, live = owner_record()
+    if live and live.get("mode") == "ios" and not live.get("stopping") and gadget.pid_alive(live.get("pid")):
+      power = {"role": live.get("power_role"), "draw_cut": live.get("draw_cut")}
+  # Runtime's public tuple omits the fallback counters written by modeld.
+  record = gadget.read_record(gadget.MODELD)
+  if not record or record.get("stopping") or not gadget.owner_alive(record) or not gadget.pid_alive(record.get("pid")):
+    return power, {}
+  return power, {k: record[k] for k in ("drops", "lags") if type(record.get(k)) is int and record[k] >= 0}
+
+
 def _jetlink_status_dict() -> dict:
   hooks = jetlink_adapter.hooks()
   st = hooks.status()
   rt = hooks.runtime()
   mode = 3 if store.alpamayo_usb() else store.get_jetlink_mode()
+  power, counters = _link_diagnostics(mode) if mode in (1, 2) else (None, {})
   return {
     "mode": mode,
+    "parked": store.get_value(store.KEY_IS_OFFROAD) is True,
     "mode_name": ("off", "usb", "ios", "alpamayo_usb")[mode],
     "charge_phone": bool(store.get_value(store.KEY_JETLINK_CHARGE_PHONE)),
+    "phone_power": power,
     "unavailable": store.get_value(store.KEY_JETLINK_UNAVAILABLE),
     "phase": getattr(st, "phase", "off"),
     "shown": bool(getattr(st, "shown", False)) if st is not None else False,
@@ -37,8 +58,8 @@ def _jetlink_status_dict() -> dict:
       "state": getattr(rt, "state", "none"),
       "name": getattr(st, "active_model", None) if getattr(rt, "active", False) else None,
       "transport": getattr(st, "transport", None),
-      "drops": getattr(rt, "drops", 0),
-      "lags": getattr(rt, "lags", 0),
+      "drops": counters.get("drops"),
+      "lags": counters.get("lags"),
     } if rt is not None else None,
   }
 

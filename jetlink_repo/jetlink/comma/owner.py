@@ -208,6 +208,7 @@ class Owner:
     # settled for the link on (steer_draw)
     self.cut = False
     self.draw_for: bool | None = None
+    self.next_draw_attempt = 0.0
     # when there was last something to do. The hold runs from here, not from
     # process start: this daemon lives across ignitions, so a hold measured
     # from its birth would expire once and then release the gadget on every
@@ -354,9 +355,7 @@ class Owner:
     return False
 
   def ensure_gadget(self, ios: bool) -> bool:
-    """Is there a gadget to present? Create it, for iOS or USB, if there is
-    none: nothing sets it up at boot, so the owner's first step does, parked
-    or onroad, and a link turned on later gets one at once."""
+    """Reuse a configured gadget even onroad. Creating iOS requires parking."""
     if gadget.link_configured():
       return True
     return self.build(ios)
@@ -369,6 +368,10 @@ class Owner:
     controller another gadget holds is tried again in seconds."""
     now = time.monotonic()
     if now < self.next_gadget_attempt and ios == self.failed_ios:
+      return False
+    # Configfs allocates the kernel's NCM function during an iOS build.
+    # This includes retries after a failed build and a cold start onroad.
+    if ios and not self.settings.confirmed_offroad():
       return False
     if not gadget.setup_gadget(ios):
       self.failed_ios = ios
@@ -669,6 +672,8 @@ class Owner:
       'pid': os.getpid(),
       'at': now,
       'mode': self.mode,
+      'draw_cut': self.cut,
+      'power_role': self.port.role if self.port.role in ('source', 'sink', 'none') else None,
       'link': None if self.built_ios is None else ('cable' if self.built_ios else 'usb'),
       'peer': self._peer,
       # root's jetlink-gadget and the lender's error, as gadget_error() puts
@@ -770,6 +775,9 @@ class Owner:
       return
     # before the gadget: a host is never drawn from while the link comes up
     self.steer_draw(True)
+    if not self.cut:
+      # No new bind or power-role request while the input limit is unknown.
+      return
     self.link_step(mode == 'ios', offroad)
     self.released = None
     if self.tuned != mode:
@@ -837,15 +845,22 @@ class Owner:
     if want == self.draw_for:
       return
     if want:
+      if time.monotonic() < self.next_draw_attempt:
+        return
       self.cut = root.run('draw', 'off', timeout=root.PORT_TIMEOUT)
-      if self.cut:
-        gadget.log.info("jetlink: drawing no current from the USB-C port")
+      if not self.cut:
+        self.next_draw_attempt = time.monotonic() + 5.
+        return
+      gadget.log.info("jetlink: USB input current limit set to zero")
     else:
       if port.power_role() != 'none':
         return   # a host is still in; looked at again next step
-      root.run('draw', 'on', timeout=root.PORT_TIMEOUT)
+      if not root.run('draw', 'on', timeout=root.PORT_TIMEOUT):
+        self.cut = False
+        self.draw_for = None
+        return
       self.cut = False
-    # settled, or failed, which is not retried every step
+    self.next_draw_attempt = 0.0
     self.draw_for = want
 
   def ensure_lender(self) -> None:

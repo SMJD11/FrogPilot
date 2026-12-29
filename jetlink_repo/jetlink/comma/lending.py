@@ -188,7 +188,14 @@ class Loan:
         continue
       self._srv, self.bound = srv, srv.getsockname()
     while True:
-      if select.select([self._srv], [], [], max(0.0, deadline - time.monotonic()))[0]:
+      # No owner reply is outstanding while waiting for the next dial. An
+      # owner restart closes the control socket but leaves our TCP listener
+      # bound. Release both before a new owner tries to take the port.
+      ready = select.select([self.conn, self._srv], [], [], max(0.0, deadline - time.monotonic()))[0]
+      if self.conn in ready:
+        self.close()
+        raise ConnectionError("USB owner lost while waiting for phone")
+      if self._srv in ready:
         conn = newest_dial(self._srv)
         if conn is not None:
           return conn

@@ -566,7 +566,8 @@ def main(demo=False, *, cleanup=None):
       model_output = joined.run(frames, warps, inputs)
       big_active = joined.chestnut
       if hooks.handed_over(joined):
-        run_count = 0
+        # Like StarPilot, reset only the switch frame's filter. Replaying
+        # startup would blind the lag check for the next ten frames.
         frame_dropped_filter.x = 0.
         frame_drop_ratio = 0.
         cloudlog.event("jetlinkHandover", state=joined.big_model_state, handovers=joined.handovers)

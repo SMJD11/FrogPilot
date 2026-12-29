@@ -83,6 +83,8 @@ def test_ios_join_and_unplug_with_alpamayo_off(isolated, monkeypatch):
       engaged = False
       big.run.side_effect = None
       assert run() == "remote" and joined.chestnut
+      engaged = True
+      assert run() == "remote" and joined.chestnut
       big.run.side_effect = ConnectionError("disconnected")
       assert run() == "local" and not joined.chestnut
       assert not joined.big_model_available
@@ -482,13 +484,26 @@ def test_pond_usb_selection_and_exit(isolated, monkeypatch):
   assert state["jetlink"]["mode_name"] == "usb" and state["alpamayo"]["mode"] == 0
   assert not store.alpamayo_usb()
   state = update(jetlink_mode=2, alpamayo_mode=MODE_SHADOW, charge_phone=True)
+  assert state["jetlink"]["parked"] is True
   assert state["jetlink"]["charge_phone"] is True
+  from jetlink.comma import gadget
+  with monkeypatch.context() as mocks:
+    owner = {"mode": "ios", "pid": 1, "at": time.monotonic(), "power_role": "sink", "draw_cut": True}
+    model = {"pid": 2, "at": time.monotonic(), "drops": 2, "lags": 5}
+    mocks.setattr(gadget, "pid_alive", lambda pid: True)
+    mocks.setattr(gadget, "owner_status", lambda: owner)
+    mocks.setattr(gadget, "read_record", lambda path: model)
+    assert pond._link_diagnostics(2) == ({"role": "sink", "draw_cut": True}, {"drops": 2, "lags": 5})
+    owner["at"] -= 300
+    model["stopping"] = True
+    assert pond._link_diagnostics(2) == (None, {})
   store.put_value(store.KEY_IS_OFFROAD, False)
   with pytest.raises(web.HTTPConflict):
     update(charge_phone=True)
   with pytest.raises(web.HTTPBadRequest):
     update(charge_phone="false")
-  assert update(charge_phone=False)["jetlink"]["charge_phone"] is False
+  state = update(charge_phone=False)
+  assert state["jetlink"]["charge_phone"] is False and state["jetlink"]["parked"] is False
   store.write_alpamayo_supervisor_status({"active": True})
   state = update(alpamayo_mode=0)
   assert state["jetlink"]["mode_name"] == "ios"

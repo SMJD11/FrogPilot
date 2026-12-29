@@ -262,7 +262,7 @@ class Port:
     lasted = now - self.role_since
     if role in ATTACHED:
       self.plugged = True
-    elif self.plugged and lasted >= UNPLUGGED:
+    elif role == 'none' and self.plugged and lasted >= UNPLUGGED:
       self._unplugged()
     if role == 'sink' and data == 'ufp':
       if not configured:
@@ -274,14 +274,16 @@ class Port:
     if self.held:
       if role == 'sink':
         self.settled = False   # a host came back
-      elif role != 'source' and lasted >= RELEASE_AFTER:
+      elif role == 'none' and lasted >= RELEASE_AFTER:
         self._release()
         # the accessory reattaches in a moment; time the gap afresh
         self.role_since, self.plugged = now, True
-    elif data == 'dfp' or (role == 'source' and data != 'ufp'):
+    elif data == 'dfp' or (role == 'source' and data != 'ufp' and not configured):
       # the comma is the host, which only a chestnut should make it. The
       # source is held at sink; a sink is asked over USB PD. A source that is
       # the device got there by a swap, and is what charging a phone looks like
+      # A missing data-role read on a configured source is ambiguous. Forcing
+      # a hold in that state would disconnect an already charging iPhone.
       hosted = now - self.roles_since
       if not self.settled and hosted >= SWAP_AFTER and now >= self.next_ask:
         if self.asks == 0 and chestnut_attached(self.chestnut_ids):
@@ -327,22 +329,24 @@ class Port:
     for the source role, unless the comma is hot. See the module's docstring."""
     if gadget.read(CONTRACT) != 'explicit':
       return   # a PR_Swap needs USB PD; a phone without it is left powering us
-    if self.zones is None:
+    if not self.zones:
       self.zones = thermal_zones()
     temp = hottest(self.zones)
-    if temp is not None:
-      self.temp = temp if self.temp is None else self.temp + (temp - self.temp) * HOT_SMOOTHING
-      if self.temp >= HOT_C:
-        if not self.said_hot:
-          gadget.log.warning("jetlink: the comma is at %.0f C; charging the iPhone waits until it is below %.0f C",
-                             self.temp, HOT_C)
-          self.said_hot = True
-        return
+    if temp is None:
+      return
+    self.temp = temp if self.temp is None else self.temp + (temp - self.temp) * HOT_SMOOTHING
+    if max(temp, self.temp) >= HOT_C:
+      if not self.said_hot:
+        gadget.log.warning("jetlink: the comma is at %.0f C; charging the iPhone waits until it is below %.0f C",
+                           max(temp, self.temp), HOT_C)
+        self.said_hot = True
+      return
     self.charge_asked = True
     if self.held:
       # the voter gates every power role change
+      if not run_script('off'):
+        return
       self.held = False
-      run_script('off')
     gadget.log.warning("jetlink: the iPhone powers the comma; asking it over USB PD to charge from it instead")
     if run_script('source'):
       gadget.log.warning("jetlink: charging the iPhone")

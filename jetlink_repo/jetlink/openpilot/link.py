@@ -200,8 +200,13 @@ class Link:
     owner ever holds ep0, so the join loop asks again with the small model
     driving. An owner whose lender cannot listen says so in the offroad alert."""
     from jetlink.comma import lending
-    if self.loan is not None and not self.loan.closed:
-      return self.loan
+    if self.loan is not None:
+      if not self.loan.closed:
+        return self.loan
+      # A failed note_server marks the loan closed without releasing the
+      # iOS listener. Release it before asking another owner to bind usb0.
+      self.loan.close()
+      self.loan = None
     # bounded by whatever the caller has left: an early present that spends its
     # whole budget here has nothing left to open the link with
     self.loan = lending.borrow(self.name, timeout=_left(deadline, lending.BORROW_TIMEOUT))

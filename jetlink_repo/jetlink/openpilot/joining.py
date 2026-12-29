@@ -340,8 +340,11 @@ class JoiningModelState:
       self._demote(BEHIND)
     self._maybe_swap()
     if self._active is self._small:
-      self._small_frames += 1
-      return self._small.run(bufs, transforms, inputs, after_enqueue)
+      result = self._small.run(bufs, transforms, inputs, after_enqueue)
+      # A prepare-only frame has no local prediction to fall back to.
+      if result is not None:
+        self._small_frames += 1
+      return result
     return self._run_big(bufs, transforms, inputs, after_enqueue)
 
   def _run_big(self, bufs, transforms, inputs, after_enqueue):
@@ -422,7 +425,12 @@ class JoiningModelState:
     and backed off."""
     big, self._big = self._big, None
     # nothing more of this model's goes ahead on the link, from this frame on
-    getattr(big, 'stop_ahead', lambda wait: None)(wait=False)
+    try:
+      getattr(big, 'stop_ahead', lambda wait: None)(wait=False)
+    except Exception:
+      # The join thread retries cleanup. A broken sender must not prevent
+      # the local model from running on the frame that lost the link.
+      self._log.exception("jetlink: could not signal the retired sender")
     if why in LAGS:
       self._lags += 1
     else:
@@ -431,6 +439,7 @@ class JoiningModelState:
       self._retired = (big, why)
     self._back_off(behind=why == BEHIND)
     self._active = self._small
+    self._small_frames = 0
     self._handed_over()
     self._loading = True
     if self._reset_small is not None:
@@ -776,7 +785,8 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
   face = op.model_face()
   ready: dict = {}
   # the setting as this modeld starts: a change waits for the next drive
-  link = links.Link(parts.log, dial=WIFI_DIAL if parts.settings.mode() == 'wifi' else None)
+  mode = parts.settings.mode()
+  link = links.Link(parts.log, dial=WIFI_DIAL if mode == 'wifi' else None)
 
   def prepare():
     from jetlink.openpilot.interface import FrameWarp, conformance
@@ -784,7 +794,11 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
     # the gadget first, so the Jetson enumerates while the warp loads. Left to
     # the join thread the bind lands ~3 s later, behind the small model's
     # first frame, and can stall a frame by hundreds of ms
-    links.present_early(link, background_thread)
+    # The iOS network gadget is already presented by jetlinkd. Opening a
+    # cable client here waits for a phone dial even with the port empty.
+    # Only the background join loop should accept that connection.
+    if mode != 'ios':
+      links.present_early(link, background_thread)
     cached = parts.spec.load()
     if cached is not None:
       img_h, img_w = cached.model_hw

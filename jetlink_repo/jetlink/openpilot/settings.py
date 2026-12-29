@@ -93,11 +93,15 @@ class Settings:
     value = self.params.get_bool(self.keys.offroad)
     return True if value is None else value
 
+  def confirmed_offroad(self) -> bool:
+    """An unknown manager state cannot authorize changes to USB hardware."""
+    return self.params.get_bool(self.keys.offroad) is True
+
   def charge_phone(self) -> bool:
     """Allow a new power-role request only with explicit offroad confirmation.
     Unlike offroad(), a missing startup param must not authorize charging."""
     key = self.keys.charge_phone
-    return bool(key) and self.params.get_bool(key) is True and self.params.get_bool(self.keys.offroad) is True
+    return bool(key) and self.params.get_bool(key) is True and self.confirmed_offroad()
 
   def marks(self) -> dict[str, int]:
     """When each watched param last changed, by key; 0 for one that is unset."""

@@ -48,7 +48,7 @@ class TcpTransport(StreamTransport):
     LinkMedium(tcpPeer:) is the same rule."""
     try:
       return CABLE_ADDRESS in (self.sock.getsockname()[0], self.sock.getpeername()[0])
-    except OSError:
+    except (OSError, IndexError):
       return False
 
   def link_info(self) -> dict:
@@ -152,6 +152,13 @@ class TcpTransport(StreamTransport):
     if timeout != self._timeout:
       self.sock.settimeout(timeout)
       self._timeout = timeout
+
+  def send(self, msg_type: int, seq: int, parts=(), flags: int = 0, timeout: float | None = None) -> None:
+    # A suspended phone can keep the cable enumerated and stop reading
+    # during engine selection or upload. Never hold the join thread forever.
+    if timeout is None and self.on_the_cable():
+      timeout = 5.0
+    super().send(msg_type, seq, parts, flags, timeout)
 
   def _write(self, bufs: list[memoryview]) -> int:
     # sendmsg keeps the header and a 393 KB body in one syscall, so with NODELAY

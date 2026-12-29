@@ -174,7 +174,29 @@ fail() {
 # -- the gadget's network, iOS only -------------------------------------------
 
 net_present() {
-  [[ -d "$GADGET/functions/$NET_FN" ]]
+  [[ -L "$GADGET/configs/c.1/$NET_FN" ]]
+}
+
+# Keep a single NCM instance until teardown. Switching to bulk USB only
+# detaches it from the active configuration. Reallocating the function
+# touches the kernel's shared Android USB device registration.
+net_attach() {
+  local fn
+  if [[ ! -d "$GADGET/functions/$NET_FN" ]]; then
+    for fn in "$CONFIGFS"/usb_gadget/*/functions/ncm.*; do
+      if [[ -d "$fn" ]]; then fail "another NCM function is already registered"; fi
+    done
+    mkdir "$GADGET/functions/$NET_FN" || fail "could not create the $NET_FN gadget function"
+  fi
+  net_present || ln -s "$GADGET/functions/$NET_FN" "$GADGET/configs/c.1/$NET_FN" ||
+    fail "could not link $NET_FN into configs/c.1"
+}
+
+net_detach() {
+  if net_present; then
+    net_down
+    rm -f "$GADGET/configs/c.1/$NET_FN" || fail "could not detach $NET_FN"
+  fi
 }
 
 dnsmasq_alive() {
@@ -289,8 +311,7 @@ net_down() {
   retrack || true
 }
 
-# The network function and its DHCP server, gone: for teardown, and for a USB
-# gadget left with one by an iOS boot. Unlinking it force-unbinds the UDC.
+# Full teardown only. Unlinking the function force-unbinds the UDC.
 net_remove() {
   local f
   net_down
@@ -401,13 +422,9 @@ cmd_gadget() {
   # owner switches only while parked. The 4.9 kernel picks the interface's MAC
   # addresses itself and refuses them from configfs; DHCP makes that harmless.
   if [[ $ios -eq 0 ]]; then
-    if net_present; then net_remove; fi
+    net_detach
   else
-    mkdir -p "functions/$NET_FN" || fail "could not create the $NET_FN gadget function"
-    # after ffs, so it takes the next interface numbers
-    [[ -L "configs/c.1/$NET_FN" ]] ||
-      ln -s "$GADGET/functions/$NET_FN" "configs/c.1/$NET_FN" ||
-      fail "could not link $NET_FN into configs/c.1"
+    net_attach
   fi
 
   mkdir -p "$FFS_MOUNT"
@@ -693,7 +710,14 @@ cmd_vm() {
 # to repeat. A reboot clears it.
 cmd_draw() {
   case "${1:-}" in
-    off) force_voter "$USB_ICL_VOTER" 0 "to stop drawing from the port" || exit 1 ;;
+    off)
+      force_voter "$USB_ICL_VOTER" 0 "to stop drawing from the port" || exit 1
+      if [[ "$(cat "$USB_ICL_VOTER/force_active" 2>/dev/null)" != 1 ||
+            "$(cat "$USB_ICL_VOTER/force_val" 2>/dev/null)" != 0 ]]; then
+        echo "jetlink: could not verify USB input current limit" >&2
+        exit 1
+      fi
+      ;;
     on) release_voter "$USB_ICL_VOTER" || exit 1 ;;
     *) usage ;;
   esac
